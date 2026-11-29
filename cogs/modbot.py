@@ -2,8 +2,10 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from typing import Optional, Union
+from weakref import WeakValueDictionary
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 
 from .report_intake import CloseReportView, ReportIntake, card_copy, status_card, trace_flow, trace_flow_error
@@ -81,6 +83,7 @@ class Modbot(commands.Cog):
         self.intakes = {}
         self.opening_reports = set()
         self.closing_reports = set()
+        self.staff_reply_locks = WeakValueDictionary()
         # dict w/ key ID and value of last left report room time
         if not hasattr(self.bot, "recently_in_report_room"):
             self.bot.recently_in_report_room = {}
@@ -104,6 +107,9 @@ class Modbot(commands.Cog):
 
         if isinstance(msg.channel, discord.VoiceChannel):
             return  # messages in new voice channel text channels were causing bugs
+
+        if msg.guild and not await self.is_staff_reply(msg):
+            return
 
         """PM Bot"""
         # This function will handle new users who are not in a report room and trying to start a new report
@@ -164,7 +170,7 @@ class Modbot(commands.Cog):
         await self.start_report_intake(msg.author, msg.channel, msg)
         return True
 
-    async def start_report_intake(self, user, channel, message=None):
+    async def start_report_intake(self, user, channel, message=None, *, source_guild_id=None):
         if (user.id in self.intakes or user.id in self.bot.db['reports']
                 or user.id in self.opening_reports):
             return
@@ -177,7 +183,7 @@ class Modbot(commands.Cog):
             )
             return
 
-        intake = ReportIntake(self, user, channel, message)
+        intake = ReportIntake(self, user, channel, message, source_guild_id=source_guild_id)
         intake.trace("first_dm_received" if message is not None else "report_command_received")
         self.intakes[user.id] = intake
         async with intake.lock:
@@ -190,49 +196,47 @@ class Modbot(commands.Cog):
 
     # for finding out which report session a certain message belongs to, None if not part of anything
     # we should only be here if a user is for sure in the report room
+    @staticmethod
+    def can_use_report_thread(thread, member):
+        if not isinstance(thread, discord.Thread) or not isinstance(member, discord.Member):
+            return False
+        if thread.parent is None:
+            return False
+        permissions = thread.permissions_for(member)
+        return permissions.view_channel and permissions.send_messages_in_threads
+
+    async def is_staff_reply(self, msg):
+        if (msg.type != discord.MessageType.reply or msg.reference is None
+                or not any(user.id == self.bot.user.id for user in msg.mentions)
+                or not self.can_use_report_thread(msg.channel, msg.author)
+                or msg.channel.id not in get_thread_id_to_thread_info(self.bot.db)):
+            return False
+        reference = msg.reference
+        if reference.channel_id != msg.channel.id or reference.message_id is None:
+            return False
+        original = reference.resolved or reference.cached_message
+        if original is None:
+            try:
+                original = await msg.channel.fetch_message(reference.message_id)
+            except discord.NotFound:
+                return False
+        return (isinstance(original, discord.Message) and original.author.id == self.bot.user.id
+                and bool(msg.content.strip() or msg.attachments or msg.stickers or msg.embeds))
+
+    async def find_staff_report(self, thread):
+        report = get_thread_id_to_thread_info(self.bot.db).get(thread.id)
+        if not report or report["guild_id"] != thread.guild.id or thread.id in self.closing_reports:
+            return None
+        user = self.bot.get_user(report["user_id"]) or await self.bot.fetch_user(report["user_id"])
+        dest = user.dm_channel or await user.create_dm()
+        if self.bot.db["reports"].get(user.id) is report and thread.id not in self.closing_reports:
+            return OpenReport(report, user, thread, thread, dest)
+        return None
+
     async def find_current_guild(self, msg: discord.Message) -> Optional[OpenReport]:
-        if msg.guild:  # guild --> DM
-            if msg.guild.id not in self.bot.db['guilds']:
-                return None  # a message in a guild not registered for a report room
-            thread_id_to_thread_info = get_thread_id_to_thread_info(self.bot.db)
-
-            if msg.channel.id not in thread_id_to_thread_info:
-                # check if msg.channel.parent is a guild report room
-                if msg.content.casefold() == "finish" and hf.is_thread_in_a_report_channel(msg.channel):
-                    # close thread, and add a "✅" reaction to the "finish" message
-                    await hf.try_add_reaction(msg, "✅")
-                    await hf.close_thread(msg.channel, finish=True)
-
-                return None  # Message not sent in one of the active threads
-
-            thread_info = thread_id_to_thread_info[msg.channel.id]
-
-            # now for sure you're messaging in the report room of a guild with an active report happening
-            current_user: Optional[discord.User] = self.bot.get_user(thread_info["user_id"])
-            if not current_user:
-                try:
-                    current_user = await self.bot.fetch_user(thread_info["user_id"])
-                except (discord.NotFound, discord.HTTPException, discord.Forbidden):
-                    current_user = None
-
-            if not current_user:
-                await msg.channel.send("I couldn't find the user connected to this report anymore, so I am closing "
-                                       "this report room.")
-                # delete the entry out of bot.db['reports']
-                del self.bot.db['reports'][thread_info["user_id"]]
-                await hf.dump_json()
-                return None  # can't find the user
-
-            report_thread = msg.channel
-            dest: discord.DMChannel = current_user.dm_channel
-            if not dest:
-                dest = await current_user.create_dm()
-                if not dest:
-                    return None  # can't create a DM with user
-
-            return OpenReport(thread_info, current_user, report_thread, report_thread, dest)
-
-        elif isinstance(msg.channel, discord.DMChannel):  # DM --> guild
+        if msg.guild:
+            return await self.find_staff_report(msg.channel)
+        if isinstance(msg.channel, discord.DMChannel):
             if msg.author.id not in self.bot.db['reports']:
                 return None
 
@@ -360,7 +364,7 @@ class Modbot(commands.Cog):
             raise
 
     async def start_report_room(self, author, guild, messages, draft, report_room_type,
-                                *, report_kind=None, anonymous=False, dm_card_id=None, flow_attempt=None) -> bool:
+                                *, report_kind=None, anonymous=False, dm_card_id=None, flow_attempt=None, member=None) -> bool:
         stage = "resolve_destination"
         try:
             if report_kind == "voice_access":
@@ -373,7 +377,7 @@ class Modbot(commands.Cog):
             stage = "permissions"
             await hf.check_bot_perms(report_channel, meta_channel, guild, author, anonymous=anonymous)
             stage = "server_roles"
-            await hf.deny_new_user_role_request(guild, author, draft, meta_channel, anonymous=anonymous)
+            await hf.deny_new_user_role_request(guild, author, draft, meta_channel, anonymous=anonymous, member=member)
         except hf.EndEarly:
             trace_flow("preflight_rejected", flow_attempt, stage=stage)
             return False
@@ -386,7 +390,7 @@ class Modbot(commands.Cog):
         try:
             report_thread = await hf.create_report_thread(
                 author, draft, report_channel, voice_report=report_room_type == 'voice' or report_kind == "voice_access",
-                anonymous=anonymous,
+                anonymous=anonymous, member=member,
             )
             trace_flow("thread_created", flow_attempt)
             stage = "deliver_draft"
@@ -429,23 +433,19 @@ class Modbot(commands.Cog):
         await self.end_report(OpenReport(report, user, thread, channel, thread), error=False)
 
     async def send_message(self, msg: discord.Message, open_report: OpenReport):
+        if isinstance(open_report.dest, discord.DMChannel):
+            if await self.send_staff_reply(open_report, msg.author, msg.content, message=msg):
+                await hf.try_add_reaction(msg, "📨")
+            return
+
         thread_info = open_report.thread_info
         new_flow = bool(thread_info.get('dm_card_id'))
-        direction = "staff_to_reporter" if isinstance(open_report.dest, discord.DMChannel) else "reporter_to_staff"
+        direction = "reporter_to_staff"
         # ignore messages starting with _ or other bot prefixes, also ignore all bot messages
         if not await hf.check_if_valid_msg(msg):
             if new_flow:
                 trace_flow("relay_ignored", direction=direction)
             return
-
-        # message is from report channel >> DMChannel
-        # this creates a list of moderator IDs
-        # whenever a moderator sends a message, it'll check their position in the list and give them a name like
-        # "Moderator 1" if they're the first ID in the list
-        if isinstance(open_report.dest, discord.DMChannel):
-            if msg.author.id not in thread_info['mods']:
-                # to be used later to specify Moderator 1, Moderator 2, etc
-                thread_info['mods'].append(msg.author.id)
 
         try:
             cont, cont2 = await self.process_msg_content(msg, open_report)
@@ -454,22 +454,15 @@ class Modbot(commands.Cog):
                 trace_flow("relay_consumed", direction=direction)
             return
 
-        from_reporter = isinstance(open_report.source, discord.DMChannel)
         followup_changed = False
         followup_ready = False
-        if from_reporter:
-            if (not thread_info.get('sent_followup_notice')
-                    and not thread_info.get('followup_answered', bool(thread_info['mods']))):
-                now = discord.utils.utcnow().timestamp()
-                previous_due = thread_info.get('followup_due_at')
-                followup_ready = previous_due is not None and now >= previous_due
-                thread_info['followup_due_at'] = now + FOLLOWUP_DELAY
-                followup_changed = True
-        elif not thread_info.get('followup_answered'):
-            thread_info['followup_answered'] = True
-            thread_info.pop('followup_due_at', None)
+        if (not thread_info.get('sent_followup_notice')
+                and not thread_info.get('followup_answered', bool(thread_info['mods']))):
+            now = discord.utils.utcnow().timestamp()
+            previous_due = thread_info.get('followup_due_at')
+            followup_ready = previous_due is not None and now >= previous_due
+            thread_info['followup_due_at'] = now + FOLLOWUP_DELAY
             followup_changed = True
-
         try:
             anonymous = open_report.dest == open_report.thread and thread_info.get('anonymous_reporter', False)
             await hf.forward_report_media(open_report.dest, msg, anonymous=anonymous)
@@ -484,13 +477,8 @@ class Modbot(commands.Cog):
         except discord.Forbidden as error:
             if new_flow:
                 trace_flow_error("relay_forbidden", error, direction=direction)
-            if open_report.dest == open_report.user.dm_channel:
-                await msg.channel.send("I couldn't send a message to the user (maybe they blocked me or left "
-                                       "the server). I will close the chat.")
-
-            elif open_report.dest == open_report.thread:
-                await msg.channel.send("I couldn't send your message to the mods. Maybe they've locked me out "
-                                       "of the report channel. I will close this chat.")
+            await msg.channel.send("I couldn't send your message to the mods. Maybe they've locked me out "
+                                   "of the report channel. I will close this chat.")
 
             await self.end_report(open_report, False)
 
@@ -503,6 +491,111 @@ class Modbot(commands.Cog):
                 await self.send_followup_notice(open_report)
             elif followup_changed:
                 await hf.dump_json()
+
+    async def send_staff_reply(self, open_report, author, content, *, message=None, attachment=None):
+        if not content.strip() and attachment is None and not (
+            message and (message.attachments or message.embeds or message.stickers)
+        ):
+            return False
+
+        report = open_report.thread_info
+        thread_id = report["thread_id"]
+        lock = self.staff_reply_locks.setdefault(thread_id, asyncio.Lock())
+        async with lock:
+            if thread_id in self.closing_reports or self.bot.db["reports"].get(report["user_id"]) is not report:
+                return False
+
+            mods = report["mods"]
+            moderator_number = mods.index(author.id) + 1 if author.id in mods else len(mods) + 1
+            guild_config = self.bot.db["guilds"].get(report["guild_id"], {})
+            permanently_visible = author.id in guild_config.get("permanent_non_anonymous_mods", ())
+            visible = report.get("not_anonymous") or permanently_visible
+            label = author.mention if visible else f"**Moderator {moderator_number}**"
+            prefix = f">>> {label}: "
+            if content.strip():
+                size = 2000 - len(prefix)
+                for start in range(0, len(content), size):
+                    await open_report.dest.send(prefix + content[start:start + size])
+            if message is not None:
+                await hf.forward_report_media(open_report.dest, message)
+            if attachment is not None:
+                await hf.send_report_attachment(open_report.dest, attachment)
+
+            if author.id not in mods:
+                mods.append(author.id)
+            report["followup_answered"] = True
+            report.pop("followup_due_at", None)
+            if permanently_visible and message is not None:
+                notified = report.setdefault("permanent_non_anonymous_notified_mods", [])
+                if author.id not in notified:
+                    notified.append(author.id)
+                    try:
+                        await message.reply(
+                            "Your identity is shown in your replies. Use `/permanent_non_anonymous` to change this.",
+                            mention_author=False,
+                        )
+                    except discord.HTTPException:
+                        pass
+            await hf.dump_json()
+        return True
+
+    @app_commands.command()
+    @app_commands.guild_only()
+    @app_commands.describe(text="Message to send to the reporter", attachment="File to send to the reporter")
+    async def reply(self, interaction: discord.Interaction, text: app_commands.Range[str, 1, 2000] = "",
+                    attachment: Optional[discord.Attachment] = None):
+        """Send a message or attachment to the reporter from an active ticket."""
+        if not self.can_use_report_thread(interaction.channel, interaction.user):
+            await interaction.response.send_message("Use this in a report thread you can post in.", ephemeral=True)
+            return
+        if not text.strip() and attachment is None:
+            await interaction.response.send_message("Include a message or attachment.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            report = await self.find_staff_report(interaction.channel)
+            if report is None:
+                await interaction.edit_original_response(content="This thread has no active report.")
+                return
+            if not await self.send_staff_reply(report, interaction.user, text, attachment=attachment):
+                await interaction.edit_original_response(content="This thread has no active report.")
+                return
+        except discord.HTTPException as error:
+            logger.warning("Staff reply failed in thread %s (HTTP %s)", interaction.channel_id, error.status)
+            await interaction.edit_original_response(content="I couldn't finish delivering that reply.")
+            return
+        await interaction.edit_original_response(content="Sent to the reporter.")
+
+    @app_commands.command()
+    @app_commands.guild_only()
+    async def close(self, interaction: discord.Interaction):
+        """Close the current report conversation."""
+        await self.close_from_staff(interaction, finish=False)
+
+    @app_commands.command()
+    @app_commands.guild_only()
+    async def finish(self, interaction: discord.Interaction):
+        """Mark the current report resolved and archive its thread."""
+        await self.close_from_staff(interaction, finish=True)
+
+    async def close_from_staff(self, interaction, *, finish):
+        thread = interaction.channel
+        if not self.can_use_report_thread(thread, interaction.user):
+            await interaction.response.send_message("Use this in a report thread you can post in.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        report = await self.find_staff_report(thread)
+        if report:
+            await self.end_report(report, error=False, finish=finish)
+        elif (finish and thread.id not in get_thread_id_to_thread_info(self.bot.db)
+              and thread.name != hf.FORUM_META_THREAD_NAME
+              and hf.is_thread_in_a_report_channel(thread)):
+            await hf.close_thread(thread, finish=True)
+        else:
+            await interaction.edit_original_response(content="This thread has no active report.")
+            return
+        result = "Report resolved." if finish else "Conversation closed."
+        await interaction.edit_original_response(content=result)
 
     async def send_followup_notice(self, open_report):
         user_id = open_report.user.id
@@ -551,31 +644,11 @@ class Modbot(commands.Cog):
                 await self.end_report(open_report, error=False, finish=False)
                 raise hf.EndEarly
 
-            # if the mods type "finish" (not the user in the DMs), close the room and mark it as resolved
             if msg.content.casefold() in ["finish"]:
-                finish = isinstance(open_report.source, discord.Thread)  # True if in report room, from mods
-                await self.end_report(open_report, error=False, finish=finish)
+                await self.end_report(open_report, error=False, finish=False)
                 raise hf.EndEarly
 
-            if isinstance(open_report.dest, discord.DMChannel):
-                guild_config = self.bot.db['guilds'].get(thread_info['guild_id'], {})
-                permanent_non_anonymous_mods: list[int] = guild_config.get('permanent_non_anonymous_mods', [])
-                is_permanently_non_anonymous = msg.author.id in permanent_non_anonymous_mods
-
-                if is_permanently_non_anonymous:
-                    notified_mods: list[int] = thread_info.setdefault('permanent_non_anonymous_notified_mods', [])
-                    if msg.author.id not in notified_mods:
-                        notified_mods.append(msg.author.id)
-                        await msg.reply("Reminder: you have permanent non-anonymous mode enabled in this server, "
-                                        "so your identity is shown in this and all other report threads.\n"
-                                        "-# To toggle this setting, use `/permanent_non_anonymous`.")
-
-                if thread_info.setdefault('not_anonymous', False) or is_permanently_non_anonymous:
-                    cont = f" {msg.author.mention}: "
-                else:
-                    cont = f">>> **Moderator {thread_info['mods'].index(msg.author.id) + 1}**: "
-            else:
-                cont = f">>> {hf.reporter_label(msg.author, thread_info.get('anonymous_reporter', False))}: "
+            cont = f">>> {hf.reporter_label(msg.author, thread_info.get('anonymous_reporter', False))}: "
 
             splice = 2000 - len(cont)
             cont += msg.content[:splice]
@@ -750,10 +823,10 @@ class Modbot(commands.Cog):
     # ############ OTHER GENERAL COMMANDS #################
     #
 
-    @commands.command()
+    @commands.hybrid_command()
     async def invite(self, ctx):
         """Get a link to invite this bot to your server"""
-        link = f"https://discordapp.com/oauth2/authorize?client_id={self.bot.user.id}&scope=bot&permissions=18496"
+        link = f"https://discord.com/oauth2/authorize?client_id={self.bot.user.id}&scope=bot%20applications.commands&permissions=18496"
         await ctx.send(f"Invite me using this link: {link}")
 
     def check_if_recently_finished_report(self, user):

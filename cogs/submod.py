@@ -1,6 +1,7 @@
 import re
 
 import discord
+from discord import app_commands
 from discord.ext import commands
 from .utils import helper_functions as hf
 
@@ -21,10 +22,12 @@ class Submod(commands.Cog):
                 return True
         return False
 
-    @commands.command()
+    @commands.hybrid_command()
+    @app_commands.guild_only()
     @commands.check(hf.is_admin)
-    async def set_submod_role(self, ctx, *roles: discord.Role):
-        """Sets the submod roles for this server. Submods can use _send."""
+    @app_commands.describe(roles="Role mentions separated by spaces")
+    async def set_submod_role(self, ctx, roles: commands.Greedy[discord.Role]):
+        """Sets the submod roles for this server. Submods can use /send."""
         if not roles:
             await ctx.send("Please mention at least one role.")
             return
@@ -46,44 +49,46 @@ class Submod(commands.Cog):
         role_mentions = ", ".join(role.mention for role in unique_roles)
         await ctx.send(f"Submod roles set to {role_mentions}", allowed_mentions=discord.AllowedMentions.none())
 
-    @commands.command()
+    @commands.hybrid_command()
+    @app_commands.guild_only()
+    @app_commands.describe(user_id="User or channel ID", msg="Text to send")
     async def send(self, ctx: commands.Context, user_id: str, *, msg: str):
-        """Sends a message to the channel ID specified"""
-        user_id_match = re.match(r'^<?[@#]?(\d{17,22})>?$', str(user_id))
-        _user_id = int(user_id_match.group(1)) if user_id_match else None
-        target = self.bot.get_channel(_user_id)
-        if not target:
-            target = self.bot.get_user(_user_id)
-            if not target:
-                await ctx.send(f"Invalid ID: {user_id}")
-                return
+        """Send an official message to a user or channel."""
+        match = re.fullmatch(r"<?[@#]?(\d{17,22})>?", user_id.strip())
+        if not match:
+            await ctx.send("Enter a Discord user ID or channel ID.")
+            return
 
-        # trying to send to any server channel
-        if hasattr(target, "guild"):
-            if target.guild != ctx.guild:
-                await ctx.send("You can only send messages to channels in this server.")
-                return
-
-        # trying to send to a user
-        elif isinstance(target, discord.User):
+        target_id = int(match.group(1))
+        await ctx.defer(ephemeral=True)
+        target = self.bot.get_channel(target_id)
+        if target is None:
             appeal_server = self.bot.get_guild(985963522796183622)
-            appeal_server_members = appeal_server.members if appeal_server else []
-            if target not in ctx.guild.members and target not in appeal_server_members:
-                await ctx.send("You can only send messages to users in this server.")
+            for guild in (ctx.guild, appeal_server):
+                if guild is None:
+                    continue
+                try:
+                    target = await guild.fetch_member(target_id)
+                except discord.NotFound:
+                    continue
+                break
+            if target is None:
+                await ctx.send("That user isn't in this server or the appeal server.", ephemeral=True)
                 return
+        elif target.guild != ctx.guild or not isinstance(target, discord.abc.Messageable):
+            await ctx.send("Choose a messageable channel in this server.", ephemeral=True)
+            return
 
         try:
             await target.send(f"Message from the mods of {ctx.guild.name}: {msg}")
-        except discord.Forbidden as e:
-            try:
-                await ctx.send(f"I can't send messages to that user. {e}")
-            except discord.Forbidden:
-                pass
+        except discord.Forbidden:
+            await ctx.send("I don't have permission to send to that user or channel.", ephemeral=True)
         else:
-            try:
-                await ctx.message.add_reaction("✅")
-            except (discord.Forbidden, discord.NotFound):
-                pass
+            if ctx.interaction:
+                await ctx.send("Message sent.", ephemeral=True)
+            else:
+                await hf.try_add_reaction(ctx.message, "✅")
+
 
 async def setup(bot):
     await bot.add_cog(Submod(bot))

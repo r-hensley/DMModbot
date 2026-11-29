@@ -155,6 +155,62 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         await self.relay(report)
         self.user.send.assert_not_awaited()
 
+    async def test_only_a_reply_that_mentions_modbot_and_targets_its_message_is_relayed(self):
+        report = await self.open_and_restart('report_user')
+        self.bot.user = Mock(id=10)
+        self.thread.parent = Mock()
+        self.thread.permissions_for.return_value = Mock(view_channel=True, send_messages_in_threads=True)
+        staff = Mock(spec=discord.Member, id=20, bot=False)
+        original = Mock(spec=discord.Message, author=self.bot.user)
+        reference = Mock(channel_id=self.thread.id, message_id=71, resolved=original)
+        message = Mock(spec=discord.Message, guild=self.guild, channel=self.thread, author=staff,
+                       type=discord.MessageType.reply, reference=reference, mentions=[],
+                       content="Staff reply", embeds=[], attachments=[], stickers=[])
+        self.cog.find_current_guild = AsyncMock(
+            return_value=modbot_module.OpenReport(report.thread_info, self.user, self.thread,
+                                                self.thread, self.user.dm_channel),
+        )
+
+        await self.cog.on_message(message)
+        self.cog.find_current_guild.assert_not_awaited()
+        message.mentions = [self.bot.user]
+        original.author = staff
+        await self.cog.on_message(message)
+        self.cog.find_current_guild.assert_not_awaited()
+        original.author = self.bot.user
+        message.content = ""
+        await self.cog.on_message(message)
+        self.cog.find_current_guild.assert_not_awaited()
+        message.content = "Staff reply"
+        await self.cog.on_message(message)
+        self.user.send.assert_awaited_once_with(">>> **Moderator 1**: Staff reply")
+        self.assertTrue(report.thread_info["followup_answered"])
+
+    async def test_failed_staff_delivery_does_not_mark_ticket_answered(self):
+        report = await self.open_and_restart('report_user')
+        self.user.send.side_effect = RuntimeError("delivery failed")
+        with self.assertRaises(RuntimeError):
+            await self.relay(report, staff=True)
+        self.assertFalse(report.thread_info["followup_answered"])
+        self.assertEqual(report.thread_info["mods"], [])
+        self.assertIn("followup_due_at", report.thread_info)
+
+    async def test_staff_slash_reply_can_send_only_an_attachment(self):
+        report = await self.open_and_restart('report_user')
+        self.cog.can_use_report_thread = Mock(return_value=True)
+        self.cog.find_staff_report = AsyncMock(
+            return_value=modbot_module.OpenReport(report.thread_info, self.user, self.thread,
+                                                self.thread, self.user.dm_channel),
+        )
+        interaction = Mock(channel=self.thread, user=Mock(id=self.user_id + 1), edit_original_response=AsyncMock())
+        interaction.response.defer = AsyncMock()
+        attachment = Mock(spec=discord.Attachment)
+        with patch.object(hf, "send_report_attachment", AsyncMock(), create=True) as send_attachment:
+            await modbot_module.Modbot.reply.callback(self.cog, interaction, attachment=attachment)
+            send_attachment.assert_awaited_once_with(self.user.dm_channel, attachment)
+        interaction.edit_original_response.assert_awaited_once_with(content="Sent to the reporter.")
+        self.assertTrue(report.thread_info["followup_answered"])
+
     async def test_closed_report_has_no_reminder(self):
         report = await self.open_and_restart('report_user')
         self.bot.db['reports'].clear()

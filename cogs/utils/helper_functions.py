@@ -3,7 +3,6 @@ import json
 import re
 import shutil
 from datetime import datetime
-from textwrap import dedent
 from typing import Optional, Union
 from copy import deepcopy
 
@@ -259,19 +258,23 @@ async def forward_report_media(destination, msg, *, anonymous=False):
     if msg.embeds and not anonymous:
         await destination.send(embeds=msg.embeds)
     for attachment in msg.attachments:
-        try:
-            file = await attachment.to_file()
-        except discord.HTTPException:
-            if anonymous:
-                raise
-            await destination.send(attachment.url)
-        else:
-            await destination.send(file=file)
+        await send_report_attachment(destination, attachment, anonymous=anonymous)
     for sticker in msg.stickers:
         try:
             await destination.send(stickers=[sticker])
         except (discord.HTTPException, discord.Forbidden):
             await destination.send(str(getattr(sticker, 'url', sticker)))
+
+
+async def send_report_attachment(destination, attachment, *, anonymous=False):
+    try:
+        file = await attachment.to_file()
+    except discord.HTTPException:
+        if anonymous:
+            raise
+        await destination.send(attachment.url)
+    else:
+        await destination.send(file=file)
 
 
 async def deliver_report_draft(report_thread, author, messages, draft, *, anonymous=False):
@@ -525,7 +528,7 @@ def escape_username(username: str):
 
 def build_report_short_description(author: discord.User, title: str, is_staff_testing = False, is_ban_appeal = False):
     entry_text = f"{title}\n"
-    entry_text += f"The user {author.mention} has entered the report room. Reply in the thread to continue. (@here)"
+    entry_text += f"The user {author.mention} has entered the report room. Open the thread to respond. (@here)"
 
     if is_staff_testing:
         entry_text = entry_text.replace("@here", "@ here ~ exempted for staff testing")
@@ -537,42 +540,32 @@ def build_report_short_description(author: discord.User, title: str, is_staff_te
     
     return entry_text
 
+STAFF_REPLY_INSTRUCTIONS = (
+    "To DM the reporter, use Discord Reply on a Modbot message with the reply ping on, or use `/reply`. "
+    "Use `/close` to end the conversation or `/finish` to mark it resolved."
+)
+
+
 def build_report_thread_header(author: discord.User, guild_id: int, *, anonymous=False):
-    thread_text = rf"""
-            I'll relay any of their messages to this 
-            channel. 
-                \- Any messages you type will be sent
-                    to the user. 
-                \- To end this chat, type `end` or `close`.
-                \- Typing `finish` will close the chat and 
-                    also add a ✅ emoji to the thread, marking 
-                    it as "Resolved".
-                \- To *not* send a certain message, start the 
-                    message with `_`. 
-                \- For example, `Hello` would be sent, but 
-                    `_What should we do` or bot
-                    commands would not be sent.
-                    Currently exempted bot prefixes:
-                    `{'`   `'.join(EXEMPTED_BOT_PREFIXES)}`
-            """
-    thread_text = dedent(thread_text)
+    thread_text = f"\nI'll relay the reporter's DMs to this thread. {STAFF_REPLY_INSTRUCTIONS}\n"
     if not anonymous:
         thread_text = add_recent_report_info(thread_text, author.id, guild_id)
     return thread_text
 
 async def create_report_thread(author: discord.User, report_text: str,
                                report_channel: Union[discord.TextChannel, discord.ForumChannel],
-                               ban_appeal: bool = False, voice_report: bool = False, *, anonymous=False):
+                               ban_appeal: bool = False, voice_report: bool = False, *, anonymous=False, member=None):
 
     if len(report_text) > 150:
         report_title = f"**{report_text[:150]}** [・・・]\n"
     else:
         report_title = f"**{report_text}**\n"
 
-    member = report_channel.guild.get_member(author.id)
+    if member is None:
+        member = report_channel.guild.get_member(author.id)
     is_staff_testing = member and report_channel.permissions_for(member).read_messages  # someone from staff is testing modbot
     if anonymous:
-        entry_text = "An anonymous reporter opened a report. Reply in the thread to continue."
+        entry_text = "An anonymous reporter opened a report."
         if not is_staff_testing:
             entry_text += " (@here)"
         name = "Anonymous report"
@@ -647,13 +640,14 @@ async def close_thread(thread: discord.Thread, finish=False):
 
 
 async def deny_new_user_role_request(guild: discord.Guild, author: discord.User, draft: str,
-                                     meta_channel: discord.Thread, *, anonymous=False):
+                                     meta_channel: discord.Thread, *, anonymous=False, member=None):
+    if guild.id in (JP_SERV_ID, SP_SERV_ID) and member is None:
+        raise EndEarly
     # #### SPECIAL STUFF FOR JP SERVER ####
     # Turn away new users asking for a role
     if guild.id == JP_SERV_ID:
         # report_room = guild.get_channel(697862475579785216)
         jho = guild.get_channel(189571157446492161)
-        member = guild.get_member(author.id)
         if guild.get_role(249695630606336000) in member.roles:  # new user role
             await member.send(f"In order to use the voice channels or this report bot, you need a language "
                               f"tag first. Please state your native language in {jho.mention}.\n"
@@ -672,7 +666,6 @@ async def deny_new_user_role_request(guild: discord.Guild, author: discord.User,
     if guild.id == SP_SERV_ID:
         # report_room = guild.get_channel(713314015014551573)
         getting_started = guild.get_channel(243838819743432704)
-        member = guild.get_member(author.id)
         found_role = False  # will be True if the user has one of the roles in native_language_roles
         for role_id in [243853718758359040, 243854128424550401, 247020385730691073]:
             role = guild.get_role(role_id)
@@ -792,12 +785,11 @@ def get_user_locale(user_id: int) -> str:
 
 def is_thread_in_a_report_channel(thread: discord.Thread) -> bool:
     """Returns True if the thread is in the main or secondary report channel of the guild."""
-    if not isinstance(thread, discord.Thread):
+    if not isinstance(thread, discord.Thread) or thread.parent_id is None:
         return False
-    report_channel = here.bot.db['guilds'][thread.guild.id].get('channel')
-    secondary_report_channel = here.bot.db['guilds'][thread.guild.id].get('secondary_channel')
-    voice_report_channel = here.bot.db['guilds'][thread.guild.id].get('voice_report_channel')
-    return thread.parent.id in [report_channel, secondary_report_channel, voice_report_channel]
+    config = here.bot.db['guilds'].get(thread.guild.id, {})
+    return thread.parent_id in (config.get('channel'), config.get('secondary_channel'),
+                                config.get('voice_report_channel'))
 
 
 def summarize(text, language="english", sentences_count=1):

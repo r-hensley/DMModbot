@@ -1,5 +1,5 @@
 import os
-from typing import Optional
+from typing import Literal, Optional
 
 import discord
 from discord import app_commands
@@ -12,24 +12,18 @@ from cogs.utils.BotUtils import bot_utils as utils
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
-INSTRUCTIONS = ["・`end` or `close` - Finish the current report.",
-                "・`finish` - Finish the report and add a ✅ emoji to the thread marking it as resolved.",
-                "・`_setup` - Setup the main report room (or to reset it completely if there's a bug).",
-                "・`_setup secondary` - Setup or reset a secondary report room for general questions about the server. "
-                "If not setup, those questions will still come to this channel. Consider creating this room for a "
-                "larger group of server helpers to answer questions that don't need to be answered by the main team "
-                "of mods on the server.",
-                "・`_setup voice` - Setup or reset a voice report room for voice channel-related reports. "
-                "If not setup, voice reports will be directed to the secondary or main report room.",
-                "・`_clear` - Clear the waiting list",
-                "・`_send <id> <message text>` - Sends a message to a user or channel. It's helpful when you "
-                "want a user to come to the report room or send an official mod message to a channel.",
-                "・`_not_anon` - Type this during a report session to reveal moderator names for future "
-                "messages. You can enter it again to return to anonymity at any time during the session, "
-                "and it'll be automatically reset to default anonymity after the session ends.",
-                "・`/block` - Block or unblock a user from entering the report room / making a ban appeal.",
-                "・`/permanent_non_anonymous` - Enable or disable permanent non-anonymous mode for yourself in this server."]
-INSTRUCTIONS = '\n'.join(INSTRUCTIONS)
+INSTRUCTIONS = "\n".join([
+    hf.STAFF_REPLY_INSTRUCTIONS,
+    "・`/setmodrole` - Choose the moderator role before setting up a report room.",
+    "・`/setup` - Set or reset the main report room.",
+    "・`/setup room:secondary` - Set a secondary room for general questions.",
+    "・`/setup room:voice` - Set a room for voice reports.",
+    "・`/clear` - Clear active report mappings for this server.",
+    "・`/send` - Send an official message to a user or channel.",
+    "・`/not_anonymous` - Toggle whether moderator names are shown in this report.",
+    "・`/block` - Block or unblock a user from reporting or appealing.",
+    "・`/permanent_non_anonymous` - Change whether your name is shown in all reports in this server.",
+])
 
 SP_SERV_ID = 243838819743432704
 RY_TEST_SERV_ID = 275146036178059265
@@ -69,10 +63,12 @@ class Admin(commands.Cog):
     # async def on_ready(self):
     #     await reinitialize_buttons(self)
 
-    @commands.command()
+    @commands.hybrid_command()
+    @app_commands.guild_only()
     async def clear(self, ctx):
-        """Clears the server state """
+        """Clear active report mappings for this server."""
         if ctx.guild.id not in self.bot.db['guilds']:
+            await ctx.send("This server has no report configuration.", ephemeral=True)
             return
         for user_id, thread_info in list(self.bot.db['reports'].items()):
             if thread_info['guild_id'] == ctx.guild.id:
@@ -80,34 +76,37 @@ class Admin(commands.Cog):
         await ctx.send("I've cleared the guild report state.")
         await hf.dump_json()
 
-    @commands.command()
-    async def setup(self, ctx, secondary: str = ""):
-        """Sets the current channel as the report room, or resets the report module.
-
-        Type `_setup secondary` to set up a secondary report room for users who have
-        just questions about the server in general rather than reports. Consider opening
-        this room up to a group of server helpers rather than the main mods only.
-        
-        Type `_setup voice` to set up a voice report room for voice channel-related reports."""
+    @commands.hybrid_command()
+    @app_commands.guild_only()
+    async def setup(self, ctx, room: Literal["main", "secondary", "voice"] = "main"):
+        """Set the current text channel or forum Meta Discussion as a report room."""
+        if not isinstance(ctx.channel, discord.TextChannel) and not (
+            isinstance(ctx.channel, discord.Thread)
+            and ctx.channel.name == hf.FORUM_META_THREAD_NAME
+            and isinstance(ctx.channel.parent, discord.ForumChannel)
+        ):
+            await ctx.send("Run this in a text channel or in the forum's Meta Discussion post.")
+            return
         guilds = self.bot.db['guilds']
         if ctx.guild.id not in guilds:
             guilds[ctx.guild.id] = {'mod_role': None}
         guild_config = guilds[ctx.guild.id]
         if not guild_config.get("mod_role"):
-            await ctx.send("Please configure the mod role first using `_setmodrole`.")
+            await ctx.send("Please configure the mod role first using `/setmodrole`.")
             return
 
-        if await self.try_reinitialize_forum_setup(ctx, guild_config, secondary):
-            await hf.dump_json()
+        if isinstance(ctx.channel, discord.Thread):
+            await ctx.defer()
+            await self.setup_forum_room(ctx, guild_config, room)
             return
 
         main_msg = (f"I've set the report channel as this channel. Now if someone messages me I'll deliver "
                     f"their messages here.\n\nIf you'd like to pin the following message, it's some instructions "
                     f"on helpful commands for the bot")
 
-        if secondary == 'secondary':
+        if room == 'secondary':
             if 'channel' not in guilds.get(ctx.guild.id, {}):
-                await ctx.send("Please set up the main report room first by typing just `_setup`.")
+                await ctx.send("Please set up the main report room first by typing just `/setup`.")
                 return
 
             main_msg = main_msg.replace("report channel", "secondary report channel")
@@ -116,9 +115,9 @@ class Admin(commands.Cog):
             await ctx.send(INSTRUCTIONS)
             await hf.dump_json()
 
-        elif secondary == 'voice':
+        elif room == 'voice':
             if 'channel' not in guilds.get(ctx.guild.id, {}):
-                await ctx.send("Please set up the main report room first by typing just `_setup`.")
+                await ctx.send("Please set up the main report room first by typing just `/setup`.")
                 return
 
             main_msg = main_msg.replace("report channel", "voice report channel")
@@ -133,63 +132,41 @@ class Admin(commands.Cog):
             await ctx.send(INSTRUCTIONS)
             await hf.dump_json()
 
-    async def try_reinitialize_forum_setup(self, ctx, guild_config: dict, secondary: str) -> bool:
+    async def setup_forum_room(self, ctx, guild_config: dict, room_type: str):
+        if room_type != "main" and not guild_config.get("channel"):
+            await ctx.send("Please set up the main report room first with `/setup`.")
+            return
         channel = ctx.channel
-        if not isinstance(channel, discord.Thread):
-            return False
-        if channel.name != hf.FORUM_META_THREAD_NAME:
-            return False
-        if not isinstance(channel.parent, discord.ForumChannel):
-            return False
-
-        guild_entry = self.bot.db['guilds'][ctx.guild.id]
-        forum_channel = channel.parent
-
-        if forum_channel.permissions_for(ctx.guild.me).manage_channels:
-            await hf.ensure_forum_tags(forum_channel)
-
-        room_type = secondary.casefold().strip() or "main"
-        if room_type == "secondary" and 'channel' not in guild_entry:
-            await ctx.send("Please set up the main report room first by typing just `_setup`.")
-            return True
-        if room_type == "voice" and 'channel' not in guild_entry:
-            await ctx.send("Please set up the main report room first by typing just `_setup`.")
-            return True
-        if room_type not in {"main", "secondary", "voice"}:
-            return False
-
-        hf.save_forum_report_config(guild_entry, room_type, forum_channel.id, channel.id)
-        await ctx.send(f"Reinitialized the {room_type} forum report room from this Meta Discussion thread.")
-        return True
-
-    @commands.command()
-    async def setmodrole(self, ctx, *, role_name):
-        """Set the mod role for your server.  Type the exact name of the role like `;setmodrole Mods`. \
-                To remove the mod role, type `;setmodrole none`."""
-        if ctx.guild.id not in self.bot.db['guilds']:
-            await ctx.send("Report channel must be set first. Use the `setup` command in the report room.")
-            return
-        guild_config = self.bot.db['guilds'][ctx.guild.id]
-        if role_name.casefold() == "none":
-            guild_config['mod_role'] = None
-            await ctx.send("Removed mod role setting for this server")
-            return
-        mod_role: discord.Role = discord.utils.find(
-            lambda role: role.name == role_name, ctx.guild.roles)
-        if not mod_role:
-            await ctx.send("The role with that name was not found")
-            return None
-        guild_config['mod_role'] = mod_role.id
-        await ctx.send(f"Set the mod role to {mod_role.name} ({mod_role.id})")
+        forum = channel.parent
+        if forum.permissions_for(ctx.guild.me).manage_channels:
+            await hf.ensure_forum_tags(forum)
+        hf.save_forum_report_config(guild_config, room_type, forum.id, channel.id)
+        await ctx.send(f"Set the {room_type} report room to {forum.mention}.")
         await hf.dump_json()
 
-    @commands.command(aliases=['not_anon', 'non_anonymous', 'non_anon', 'reveal'])
-    async def not_anonymous(self, ctx, *, no_args_allowed=None):
-        """This command will REVEAL moderator names to the user for the current report session."""
-        if no_args_allowed:
-            return  # to prevent someone unintentionally calling this command like "_reveal his face"
+    @commands.hybrid_command(ignore_extra=False)
+    @app_commands.guild_only()
+    @app_commands.describe(role="Moderator role", clear="Remove the configured moderator role")
+    async def setmodrole(self, ctx, role: Optional[discord.Role] = None, clear: bool = False):
+        """Set or clear the moderator role."""
+        if (role is None and not clear) or (role is not None and clear):
+            await ctx.send("Choose a role or set `clear` to true.", ephemeral=True)
+            return
+        guild_config = self.bot.db['guilds'].setdefault(ctx.guild.id, {})
+        guild_config['mod_role'] = role.id if role else None
+        await hf.dump_json()
+        if role:
+            await ctx.send(f"Set the mod role to {role.name} ({role.id}).")
+        else:
+            await ctx.send("Removed the mod role setting.")
+
+    @commands.hybrid_command(aliases=['not_anon', 'non_anonymous', 'non_anon', 'reveal'], ignore_extra=False)
+    @app_commands.guild_only()
+    async def not_anonymous(self, ctx):
+        """Toggle moderator anonymity for the current report."""
         thread_id_to_thread_info = get_thread_id_to_thread_info(self.bot.db)
         if ctx.channel.id not in thread_id_to_thread_info:
+            await ctx.send("This thread has no active report.", ephemeral=True)
             return
         thread_info = thread_id_to_thread_info[ctx.channel.id]
         not_anon = thread_info.setdefault(
@@ -198,7 +175,7 @@ class Admin(commands.Cog):
         if not not_anon:  # default option, moderators are still anonymous
             thread_info['not_anonymous'] = True
             await ctx.send("In future messages for this report session, your names will be revealed to the reporter. "
-                           f"Type `{ctx.message.content}` to make your names anonymous again. "
+                           "Use `/not_anonymous` again to return to anonymity. "
                            "When this report ends, the setting will be reset and "
                            "in the next report you will be anonymous again.")
         else:
@@ -211,7 +188,7 @@ class Admin(commands.Cog):
         # noinspection PyTypeChecker
         cog: Modbot = self.bot.get_cog("Modbot")
         try:
-            await button_interaction.user.create_dm()
+            dm = await button_interaction.user.create_dm()
         except discord.Forbidden:
             await button_interaction.response.send_message("I was unable to send you a DM message", ephemeral=True)
             return
@@ -225,17 +202,16 @@ class Admin(commands.Cog):
         # create a link to bring user to their own DM, it will look like this
         # https://discord.com/channels/@me/713269937556291696/9999999999999999999
         # the '9' * 19 at the end refers to a message ID. Choosing 9999... will bring user to the bottom of the chat
-        dm_url_link = f"{button_interaction.user.dm_channel.jump_url}/{'9' * 19}"
+        dm_url_link = f"{dm.jump_url}/{'9' * 19}"
         prompt = ("Use the report form in this DM to choose a server and draft your report."
                   if button_interaction.guild is None else f"Check your private messages from me → {dm_url_link}")
         await button_interaction.response.send_message(prompt, ephemeral=True)
         
         try:
-            if button_interaction.guild is None:
-                await cog.start_report_intake(button_interaction.user, button_interaction.user.dm_channel)
-            else:
-                await button_interaction.user.send("Please start your report by typing to me your message here.")
-            # guild, report_room_type = await cog.ask_report_type(button_interaction.user, button_interaction.guild)
+            await cog.start_report_intake(
+                button_interaction.user, dm,
+                source_guild_id=button_interaction.guild.id if button_interaction.guild is not None else None,
+            )
         except discord.Forbidden:
             await button_interaction.followup.send("`❌ ERROR ❌`: I could not send a message to you due to your "
                                                    "privacy settings."
@@ -243,10 +219,6 @@ class Admin(commands.Cog):
                                                    ephemeral=True)
             return
         
-        # if guild:
-        #     await cog.start_report_room(button_interaction.user, guild, msg=None,
-        #                                 report_room_type=report_room_type, ban_appeal=False)
-
     async def setup_report_button_view(self,
                                        channel_id: int,
                                        msg_id: int = None) -> Optional[discord.Message]:
@@ -288,9 +260,9 @@ class Admin(commands.Cog):
     @app_commands.command()
     async def report(self, interaction: discord.Interaction):
         """Start a report with server staff, including from DMs"""
-        if interaction.guild is not None and interaction.guild.id not in self.bot.db.get('guilds', {}):
+        if interaction.guild is not None and not self.bot.db.get('guilds', {}).get(interaction.guild.id, {}).get('channel'):
             await interaction.response.send_message(
-                "This server has not set up a report room yet. Please ask the server admins to run `_setup`.",
+                "This server has not set up a report room yet. Please ask the server admins to run `/setup`.",
                 ephemeral=True)
             return
         await self.report_button_callback(interaction)

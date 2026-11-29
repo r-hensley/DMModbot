@@ -23,9 +23,9 @@ def literal(tree, name):
 
 
 def command_reference():
-    prefixes = {"commands.command": "_", "app_commands.command": "/"}
+    prefixes = {"commands.command": "_", "commands.hybrid_command": "/", "app_commands.command": "/"}
     rows = []
-    for path in ("cogs/admin.py", "cogs/submod.py", "cogs/resolve_after.py"):
+    for path in ("cogs/admin.py", "cogs/modbot.py", "cogs/submod.py", "cogs/resolve_after.py"):
         for node in ast.walk(source(path)):
             if not isinstance(node, ast.AsyncFunctionDef):
                 continue
@@ -42,10 +42,12 @@ def command_reference():
                 name = prefix + options.get("name", node.name)
                 if prefix == "/":
                     args = node.args.args[2:]  # self, interaction
-                    required = len(args) - len(node.args.defaults)
-                    for i, arg in enumerate(args):
+                    defaults = [None] * (len(args) - len(node.args.defaults)) + node.args.defaults
+                    args = args + node.args.kwonlyargs
+                    defaults = defaults + node.args.kw_defaults
+                    for arg, default in zip(args, defaults):
                         option = f"{arg.arg}:…"
-                        name += f" {option}" if i < required else f" [{option}]"
+                        name += f" {option}" if default is None else f" [{option}]"
                 description = options.get("description") or ast.get_docstring(node) or ""
                 summary = description.splitlines()[0].strip() if description else ""
                 summary = summary.split(". ", 1)[0].replace("|", "\\|")

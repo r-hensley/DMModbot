@@ -25,7 +25,8 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         self.user.dm_channel.get_partial_message = Mock(return_value=self.card)
         self.message = self.message_with("hi")
         self.guild = SimpleNamespace(id=8732, name="Shared Server", me=object())
-        self.guild.get_member = Mock(return_value=self.user)
+        self.guild.get_member = Mock(return_value=None)
+        self.guild.fetch_member = AsyncMock(return_value=self.user)
         self.thread = SimpleNamespace(id=4477, guild=self.guild, mention="<#4477>", send=AsyncMock(),
                                       archived=False, locked=False, edit=AsyncMock())
         marker = SimpleNamespace(create_thread=AsyncMock(return_value=self.thread), add_reaction=AsyncMock())
@@ -57,7 +58,7 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
                                                         send_modal=AsyncMock()))
 
     async def run_report_command(self, guild=None):
-        self.user.create_dm = AsyncMock()
+        self.user.create_dm = AsyncMock(return_value=self.user.dm_channel)
         self.user.send = AsyncMock()
         self.user.dm_channel.jump_url = "https://discord.com/channels/@me/123"
         self.bot.get_cog = Mock(return_value=self.cog)
@@ -68,10 +69,13 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         return interaction
 
     async def test_dm_report_command_starts_empty_draft_with_server_selection(self):
-        other = SimpleNamespace(id=8733, name="Another Server", get_member=Mock(return_value=self.user))
-        blocked = SimpleNamespace(id=8734, name="Blocked Server", get_member=Mock(return_value=self.user))
-        self.bot.guilds.extend([other, blocked])
-        self.bot.db["guilds"].update({other.id: {"channel": 8081}, blocked.id: {"channel": 8082}})
+        other = SimpleNamespace(id=8733, name="Another Server", fetch_member=AsyncMock(return_value=self.user))
+        blocked = SimpleNamespace(id=8734, name="Blocked Server", fetch_member=AsyncMock())
+        missing = discord.NotFound(Mock(status=404), {"code": 10007, "message": "Unknown Member"})
+        unrelated = SimpleNamespace(id=8735, name="Unrelated", fetch_member=AsyncMock(side_effect=missing))
+        self.bot.guilds.extend([other, blocked, unrelated])
+        self.bot.db["guilds"].update({other.id: {"channel": 8081}, blocked.id: {"channel": 8082},
+                                      unrelated.id: {"channel": 8083}})
         self.bot.get_guild = {guild.id: guild for guild in self.bot.guilds}.get
         self.bot.db["blocked_users"] = {blocked.id: [self.user.id]}
 
@@ -82,6 +86,10 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(intake.messages, [])
         await intake.begin(self.interaction())
         self.assertEqual(intake.guild_ids, [other.id, self.guild.id])
+        self.guild.fetch_member.assert_awaited_once_with(self.user.id)
+        other.fetch_member.assert_awaited_once_with(self.user.id)
+        unrelated.fetch_member.assert_awaited_once_with(self.user.id)
+        blocked.fetch_member.assert_not_awaited()
         self.assertIsNone(intake.guild_id)
         self.assertIn(intake.copy["server"], repr(intake.view.to_components()))
         await intake.select_guild(self.interaction(values=[str(self.guild.id)]))
@@ -135,10 +143,29 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not set up a report room", interaction.response.send_message.call_args.args[0])
         self.user.create_dm.assert_not_awaited()
 
-    async def test_server_report_command_still_prompts_for_dm_message(self):
+    async def test_server_report_command_prefills_and_checks_only_its_server(self):
+        other = SimpleNamespace(id=8733, name="Another Server", fetch_member=AsyncMock(return_value=self.user))
+        self.bot.guilds.append(other)
+        self.bot.db["guilds"][other.id] = {"channel": 8081}
         await self.run_report_command(self.guild)
-        self.user.send.assert_awaited_once_with("Please start your report by typing to me your message here.")
+        intake = self.cog.intakes[self.user.id]
+        await intake.begin(self.interaction())
+        self.assertEqual(intake.guild_id, self.guild.id)
+        self.guild.fetch_member.assert_awaited_once_with(self.user.id)
+        other.fetch_member.assert_not_awaited()
+
+    async def test_submit_rejects_reporter_who_left_the_server(self):
+        await self.cog.receive_users(self.message_with("Report details"))
+        intake = self.cog.intakes[self.user.id]
+        await intake.begin(self.interaction())
+        await intake.select_topic(self.interaction(values=["report"]))
+        self.guild.fetch_member.side_effect = discord.NotFound(
+            Mock(status=404), {"code": 10007, "message": "Unknown Member"},
+        )
+        await intake.submit(self.interaction())
+        self.assertEqual(self.guild.fetch_member.await_count, 2)
         self.assertNotIn(self.user.id, self.cog.intakes)
+        self.staff.send.assert_not_awaited()
 
     async def test_language_is_saved_when_welcome_is_replaced(self):
         await self.cog.receive_users(self.message)

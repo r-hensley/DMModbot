@@ -38,12 +38,6 @@ discord.utils.setup_logging()
 
 # noinspection lines to fix pycharm error saying Intents doesn't have members and Intents is read-only
 intents = discord.Intents.default()
-# noinspection PyUnresolvedReferences,PyDunderSlots
-intents.members = True
-# noinspection PyUnresolvedReferences,PyDunderSlots
-intents.typing = True
-# noinspection PyUnresolvedReferences,PyDunderSlots
-intents.message_content = True
 
 if not os.path.exists(f"{dir_path}/.env"):
     txt = ("# Fill this file with your data\nDEFAULT_PREFIX=_\nBOT_TOKEN=0000\nOWNER_ID=0000\n"
@@ -61,7 +55,8 @@ if not os.getenv("BOT_TOKEN"):
 
 class Modbot(Bot):
     def __init__(self):
-        super().__init__(description="Bot by Ryry013#9234", command_prefix=os.getenv("DEFAULT_PREFIX"),
+        prefix = commands.when_mentioned_or(os.getenv("DEFAULT_PREFIX") or "_")
+        super().__init__(description="Bot by Ryry013#9234", command_prefix=prefix,
                          intents=intents, owner_id=int(os.getenv("OWNER_ID") or 0) or None)
         print('starting loading of jsons')
         db_file_path = f"{dir_path}/modbot.json"

@@ -366,7 +366,7 @@ class IntakeView(ReportLayoutView):
 
 
 class ReportIntake:
-    def __init__(self, cog, user, channel, message=None):
+    def __init__(self, cog, user, channel, message=None, *, source_guild_id=None):
         self.cog = cog
         self.bot = cog.bot
         self.attempt = uuid4().hex[:12]
@@ -376,6 +376,8 @@ class ReportIntake:
         self.copy = card_copy(hf.get_user_locale(self.user.id))
         self.view = IntakeView(self)
         self.message = None
+        self.source_guild_id = source_guild_id
+        self.members = {}
         self.guild_ids = []
         self.guild_id = None
         self.page = 0
@@ -401,9 +403,36 @@ class ReportIntake:
             guild is not None
             and guild.id != int(os.getenv("BAN_APPEALS_GUILD_ID") or 0)
             and self.bot.db["guilds"].get(guild.id, {}).get("channel")
-            and guild.get_member(self.user.id) is not None
             and self.user.id not in self.bot.db.get("blocked_users", {}).get(guild.id, ())
         )
+
+    async def fetch_member(self, guild):
+        try:
+            return await guild.fetch_member(self.user.id)
+        except discord.NotFound:
+            return None
+
+    async def find_memberships(self):
+        candidates = (self.bot.guilds if self.source_guild_id is None
+                      else [self.bot.get_guild(self.source_guild_id)])
+        guilds = [guild for guild in candidates if self.eligible(guild)]
+        limit = asyncio.Semaphore(4)
+
+        async def lookup(guild):
+            async with limit:
+                return await self.fetch_member(guild)
+
+        results = await asyncio.gather(*(lookup(guild) for guild in guilds), return_exceptions=True)
+        for guild, result in zip(guilds, results):
+            if isinstance(result, discord.HTTPException):
+                logger.warning("Unable to verify report membership in guild %s (HTTP %s)", guild.id, result.status)
+            elif isinstance(result, BaseException):
+                raise result
+            elif result is not None:
+                self.members[guild.id] = result
+        return (sorted((guild for guild in guilds if guild.id in self.members),
+                       key=lambda guild: (guild.name.casefold(), guild.id)),
+                any(isinstance(result, discord.HTTPException) for result in results))
 
     async def welcome(self):
         self.trace("welcome_sending")
@@ -425,8 +454,7 @@ class ReportIntake:
             self.bot.db.setdefault("user_localizations", {})[self.user.id] = locale
             await hf.dump_json()
             self.trace("locale_saved", supported=locale in COPY)
-            guilds = sorted((guild for guild in self.bot.guilds if self.eligible(guild)),
-                            key=lambda guild: (guild.name.casefold(), guild.id))
+            guilds, lookup_failed = await self.find_memberships()
             self.guild_ids = [guild.id for guild in guilds]
             self.trace("servers_checked", eligible=len(guilds))
             if len(guilds) == 1:
@@ -439,7 +467,8 @@ class ReportIntake:
             self.view.stop()
             if not guilds:
                 self.cog.intakes.pop(self.user.id, None)
-                await self.channel.send(view=status_card(self.copy["none"]))
+                reason = "unavailable" if lookup_failed or self.source_guild_id is not None else "none"
+                await self.channel.send(view=status_card(self.copy[reason]))
                 self.trace("no_servers_notice_sent")
                 return
             self.view = IntakeView(self)
@@ -498,8 +527,7 @@ class ReportIntake:
                 account = discord.utils.escape_markdown(self.previous_account)
                 items.append(display(f"**{copy['previous_account']}**\n{account}"))
             if self.voice_wait:
-                guild = self.bot.get_guild(self.guild_id)
-                member = guild.get_member(self.user.id) if guild is not None else None
+                member = self.members.get(self.guild_id)
                 joined_at = getattr(member, "joined_at", None)
                 wait = copy["voice_wait"]
                 if joined_at and (ready_at := joined_at + timedelta(hours=3)) > discord.utils.utcnow():
@@ -651,13 +679,23 @@ class ReportIntake:
                 self.trace("submit_stale")
                 return
             guild = self.bot.get_guild(self.guild_id) if self.guild_id else None
-            if (not self.eligible(guild) or self.user.id in self.bot.db["reports"]
+            if (self.guild_id not in self.members or not self.eligible(guild)
+                    or self.user.id in self.bot.db["reports"]
                     or self.user.id in self.cog.opening_reports):
                 self.trace("submit_unavailable")
                 await self.finish(self.copy["unavailable"])
                 return
             if self.topic not in TOPICS or not self.ready_to_send():
                 self.trace("submit_incomplete")
+                return
+            try:
+                member = await self.fetch_member(guild)
+            except discord.HTTPException as error:
+                logger.warning("Unable to recheck report membership in guild %s (HTTP %s)", guild.id, error.status)
+                await self.finish(self.copy["unavailable"])
+                return
+            if member is None or not self.eligible(guild):
+                await self.finish(self.copy["unavailable"])
                 return
             # Once a moderator thread may exist, retire this draft to avoid submitting it twice.
             self.view.stop()
@@ -675,7 +713,7 @@ class ReportIntake:
                 success = await self.cog.start_report_room(
                     self.user, guild, self.messages, draft, room_type,
                     report_kind=report_kind, anonymous=anonymous, dm_card_id=self.message.id,
-                    flow_attempt=self.attempt,
+                    flow_attempt=self.attempt, member=member,
                 )
             finally:
                 self.cog.opening_reports.discard(self.user.id)

@@ -14,7 +14,7 @@ python3 -m venv .venv
 ```
 
 If you already cloned the repo, run `git submodule update --init --recursive`.
-Invite the bot to your server with the `bot` and `applications.commands` scopes. Enable the **Server Members Intent** and **Message Content Intent** in the Discord Developer Portal.
+Invite the bot to your server with the `bot` and `applications.commands` scopes.
 
 Create a private `.env` alongside `Modbot.py` with these settings.
 
@@ -28,14 +28,14 @@ Create a private `.env` alongside `Modbot.py` with these settings.
 | `BAN_APPEALS_GUILD_ID` | Optional appeal server ID. Use `0` or omit it when appeals are disabled. |
 | `DMMODBOT_CONTROL_SOCKET` | Optional absolute path for the local control socket. |
 
-Start the bot with `.venv/bin/python Modbot.py`. The bot owner can run `_sync` in Discord to publish slash commands after setup or after a command signature changes. Use Discord’s app command permissions to grant moderation commands to the appropriate roles and channels.
+Start the bot with `.venv/bin/python Modbot.py`. The bot owner can run `@Modbot sync` in a server to publish slash commands after setup or after a command signature changes. Use Discord’s app command permissions to grant moderation commands to the appropriate roles and channels.
 
 ## Set up report rooms
 
 1. Restrict the report channel or forum to the bot and the staff who should handle its tickets. Give the bot access to view the channel, read history, post, and create and manage threads. Give it **Manage Channels** during forum setup so it can create tags.
-2. For a text channel, run `_setup` there to initialize the server entry, then `_setmodrole Moderators` using the exact role name, then `_setup` again to save the room.
-3. For a forum, the bot owner can run `_setup_forum <forum_id> main` from that server to create or reuse the pinned **Meta Discussion** post and set up tags. Set the mod role with `_setmodrole Moderators`. A server admin can also create a **Meta Discussion** post manually and run the same `_setup`, `_setmodrole`, `_setup` sequence inside it.
-4. After configuring the main room, use `_setup secondary` or `_setup voice` in the corresponding text channel or inside its forum’s **Meta Discussion** post. The owner can use `_setup_forum <forum_id> secondary` or `_setup_forum <forum_id> voice` to provision those forums.
+2. Run `/setmodrole` and choose your moderator role. For a text channel, run `/setup` in that channel.
+3. For a forum, create a **Meta Discussion** post and run `/setup` inside it. The bot owner can also provision the forum with `@Modbot setup_forum <forum_id> main`.
+4. After configuring the main room, use `/setup room:secondary` or `/setup room:voice` in the corresponding text channel or inside its forum’s **Meta Discussion** post.
 
 Send a test report from a member account. Check that it reaches the intended room and that a staff reply reaches the member’s DM.
 
@@ -53,11 +53,11 @@ Ordinary reports for an unconfigured secondary or voice room go to the main room
 
 ## Manage tickets
 
-- Reply from the ticket thread to reach the reporter by DM. Start a staff-only message with `>>> ` to keep it in the thread.
-- Type `end` or `close` to end the conversation. Type `finish` from the staff thread to mark it resolved and archive it.
+- To DM the reporter, use Discord **Reply** on a Modbot message with the reply ping enabled, or use `/reply` with text or an attachment. Ordinary thread messages stay with staff.
+- Use `/close` to end the conversation or `/finish` to mark it resolved and archive it. Reporters can use the close button or type `close` in DMs.
 - Run `/resolve_after time:1d` inside a ticket to schedule closure. From **Meta Discussion**, specify `post` to select a ticket in that same forum. A reporter reply cancels the timer.
 - Use `/block` with either a member or a user ID to toggle that user’s access to the report room.
-- Use `_clear` only when recovering server report state. It removes the server’s active report mappings and disconnects their DM relay.
+- Use `/clear` only when recovering server report state. It removes the server’s active report mappings and disconnects their DM relay.
 
 ### Discord commands
 
@@ -66,17 +66,21 @@ The prefix `_` follows the example configuration. Brackets around slash options 
 | Command | Purpose |
 | --- | --- |
 | `/block [member:…] [member_id:…]` | Blocks a user from entering the modbot (choose only one argument option) |
+| `/clear` | Clear active report mappings for this server. |
+| `/close` | Close the current report conversation. |
 | `/create_report_button` | Creates a report button in the current channel |
+| `/finish` | Mark the current report resolved and archive its thread. |
+| `/invite` | Get a link to invite this bot to your server |
+| `/not_anonymous` | Toggle moderator anonymity for the current report. |
 | `/permanent_non_anonymous enabled:…` | Enable or disable permanent non-anonymous mode for your messages in report threads. |
 | `/post_instructions` | Posts instructions for modbot to be pinned in the current channel |
+| `/reply [text:…] [attachment:…]` | Send a message or attachment to the reporter from an active ticket. |
 | `/report` | Start a report with server staff, including from DMs |
 | `/resolve_after time:… [post:…]` | Automatically resolve a forum ticket if the user doesn't reply in time. |
-| `_clear` | Clears the server state |
-| `_not_anonymous` | This command will REVEAL moderator names to the user for the current report session. |
-| `_send` | Sends a message to the channel ID specified |
-| `_set_submod_role` | Sets the submod roles for this server |
-| `_setmodrole` | Set the mod role for your server |
-| `_setup` | Sets the current channel as the report room, or resets the report module. |
+| `/send user_id:… msg:…` | Send an official message to a user or channel. |
+| `/set_submod_role roles:…` | Sets the submod roles for this server |
+| `/setmodrole [role:…] [clear:…]` | Set or clear the moderator role. |
+| `/setup [room:…]` | Set the current text channel or forum Meta Discussion as a report room. |
 
 ## Control the bot on its host
 
