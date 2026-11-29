@@ -84,6 +84,7 @@ class Modbot(commands.Cog):
         self.opening_reports = set()
         self.closing_reports = set()
         self.staff_reply_locks = WeakValueDictionary()
+        self.staff_reply_notice_lock = asyncio.Lock()
         # dict w/ key ID and value of last left report room time
         if not hasattr(self.bot, "recently_in_report_room"):
             self.bot.recently_in_report_room = {}
@@ -108,8 +109,16 @@ class Modbot(commands.Cog):
         if isinstance(msg.channel, discord.VoiceChannel):
             return  # messages in new voice channel text channels were causing bugs
 
-        if msg.guild and not await self.is_staff_reply(msg):
-            return
+        if msg.guild:
+            if (msg.type not in (discord.MessageType.default, discord.MessageType.reply)
+                    or not self.can_use_report_thread(msg.channel, msg.author)
+                    or msg.channel.id in self.closing_reports
+                    or msg.channel.id not in get_thread_id_to_thread_info(self.bot.db)):
+                return
+            await self.show_staff_reply_notice(msg.channel, msg.author)
+            if not await self.is_staff_reply(msg):
+                await hf.try_add_reaction(msg, "🔇")
+                return
 
         """PM Bot"""
         # This function will handle new users who are not in a report room and trying to start a new report
@@ -124,6 +133,9 @@ class Modbot(commands.Cog):
         # can be None if the above message was not sent to one of the open report threads in a server: i.e., it's
         # a random unrelated message in a server in a random channel
         if open_report and open_report.thread_info['thread_id'] not in self.closing_reports:
+            if msg.guild and (action := msg.content.strip().casefold()) in ("close", "finish"):
+                await self.end_report(open_report, error=False, finish=action == "finish")
+                return
             new_flow = bool(open_report.thread_info.get('dm_card_id'))
             direction = "staff_to_reporter" if msg.guild else "reporter_to_staff"
             if new_flow:
@@ -205,11 +217,27 @@ class Modbot(commands.Cog):
         permissions = thread.permissions_for(member)
         return permissions.view_channel and permissions.send_messages_in_threads
 
+    async def show_staff_reply_notice(self, thread, member):
+        seen = self.bot.db.setdefault("staff_reply_notice_seen", [])
+        if member.id in seen:
+            return
+        async with self.staff_reply_notice_lock:
+            if member.id in seen:
+                return
+            try:
+                await thread.send(
+                    f"{member.mention} Replying to reports has changed. {hf.STAFF_REPLY_INSTRUCTIONS}",
+                    allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False),
+                )
+            except discord.HTTPException as error:
+                logger.warning("Could not post staff reply instructions in thread %s (HTTP %s)", thread.id, error.status)
+                return
+            seen.append(member.id)
+            await hf.dump_json()
+
     async def is_staff_reply(self, msg):
         if (msg.type != discord.MessageType.reply or msg.reference is None
-                or not any(user.id == self.bot.user.id for user in msg.mentions)
-                or not self.can_use_report_thread(msg.channel, msg.author)
-                or msg.channel.id not in get_thread_id_to_thread_info(self.bot.db)):
+                or not any(user.id == self.bot.user.id for user in msg.mentions)):
             return False
         reference = msg.reference
         if reference.channel_id != msg.channel.id or reference.message_id is None:
@@ -557,6 +585,7 @@ class Modbot(commands.Cog):
             if report is None:
                 await interaction.edit_original_response(content="This thread has no active report.")
                 return
+            await self.show_staff_reply_notice(interaction.channel, interaction.user)
             if not await self.send_staff_reply(report, interaction.user, text, attachment=attachment):
                 await interaction.edit_original_response(content="This thread has no active report.")
                 return
@@ -586,6 +615,7 @@ class Modbot(commands.Cog):
         await interaction.response.defer(ephemeral=True, thinking=True)
         report = await self.find_staff_report(thread)
         if report:
+            await self.show_staff_reply_notice(thread, interaction.user)
             await self.end_report(report, error=False, finish=finish)
         elif (finish and thread.id not in get_thread_id_to_thread_info(self.bot.db)
               and thread.name != hf.FORUM_META_THREAD_NAME

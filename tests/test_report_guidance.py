@@ -1,6 +1,7 @@
 """Report-specific guidance must survive saving and restarting the bot."""
 from datetime import datetime, timedelta, timezone
 import importlib
+import asyncio
 import json
 import sys
 import types
@@ -17,6 +18,7 @@ utils_package = types.ModuleType('_report_guidance_test_cogs.utils')
 utils_package.__path__ = [str(Path(test_package.__path__[0]) / 'utils')]
 hf = types.ModuleType('_report_guidance_test_cogs.utils.helper_functions')
 hf.EndEarly = type('EndEarly', (Exception,), {})
+hf.STAFF_REPLY_INSTRUCTIONS = "Reply to Modbot to send a message to the reporter."
 with patch.dict(sys.modules, {
     test_package.__name__: test_package,
     utils_package.__name__: utils_package,
@@ -155,26 +157,32 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         await self.relay(report)
         self.user.send.assert_not_awaited()
 
-    async def test_only_a_reply_that_mentions_modbot_and_targets_its_message_is_relayed(self):
-        report = await self.open_and_restart('report_user')
+    def staff_message(self, report, content="Staff reply"):
         self.bot.user = Mock(id=10)
         self.thread.parent = Mock()
         self.thread.permissions_for.return_value = Mock(view_channel=True, send_messages_in_threads=True)
-        staff = Mock(spec=discord.Member, id=20, bot=False)
+        staff = Mock(spec=discord.Member, id=20, bot=False, mention="<@20>")
         original = Mock(spec=discord.Message, author=self.bot.user)
         reference = Mock(channel_id=self.thread.id, message_id=71, resolved=original)
         message = Mock(spec=discord.Message, guild=self.guild, channel=self.thread, author=staff,
-                       type=discord.MessageType.reply, reference=reference, mentions=[],
-                       content="Staff reply", embeds=[], attachments=[], stickers=[])
+                       type=discord.MessageType.reply, reference=reference, mentions=[self.bot.user],
+                       content=content, embeds=[], attachments=[], stickers=[])
         self.cog.find_current_guild = AsyncMock(
             return_value=modbot_module.OpenReport(report.thread_info, self.user, self.thread,
                                                 self.thread, self.user.dm_channel),
         )
+        return message
 
+    async def test_only_a_reply_that_mentions_modbot_and_targets_its_message_is_relayed(self):
+        report = await self.open_and_restart('report_user')
+        message = self.staff_message(report)
+        original = message.reference.resolved
+
+        message.mentions = []
         await self.cog.on_message(message)
         self.cog.find_current_guild.assert_not_awaited()
         message.mentions = [self.bot.user]
-        original.author = staff
+        original.author = message.author
         await self.cog.on_message(message)
         self.cog.find_current_guild.assert_not_awaited()
         original.author = self.bot.user
@@ -185,6 +193,49 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         await self.cog.on_message(message)
         self.user.send.assert_awaited_once_with(">>> **Moderator 1**: Staff reply")
         self.assertTrue(report.thread_info["followup_answered"])
+        self.assertEqual([call.args[1] for call in hf.try_add_reaction.await_args_list], ["🔇", "🔇", "🔇", "📨"])
+
+    async def test_staff_notice_is_public_once_per_user_and_survives_restart(self):
+        report = await self.open_and_restart('report_user')
+        message = self.staff_message(report, content="")
+        message.type = discord.MessageType.default
+        self.thread.send.reset_mock()
+
+        await asyncio.gather(self.cog.on_message(message), self.cog.on_message(message))
+        self.cog.find_current_guild.assert_not_awaited()
+        self.user.send.assert_not_awaited()
+        self.thread.send.assert_awaited_once()
+        self.assertIn("<@20> Replying to reports has changed", self.thread.send.await_args.args[0])
+        self.assertEqual(json.loads(self.saved_json)["staff_reply_notice_seen"], [20])
+        self.assertEqual([call.args[1] for call in hf.try_add_reaction.await_args_list], ["🔇", "🔇"])
+
+        self.bot.db = db_module.str_keys_to_int_keys(json.loads(self.saved_json))
+        self.cog = modbot_module.Modbot(self.bot)
+        await self.cog.on_message(message)
+        self.thread.send.assert_awaited_once()
+        message.author = Mock(spec=discord.Member, id=21, bot=False, mention="<@21>")
+        await self.cog.on_message(message)
+        self.assertEqual(self.thread.send.await_count, 2)
+        self.assertEqual(self.bot.db["staff_reply_notice_seen"], [20, 21])
+
+    async def test_native_close_and_finish_require_a_reply_and_are_not_forwarded(self):
+        report = await self.open_and_restart('report_user')
+        message = self.staff_message(report)
+        self.cog.end_report = AsyncMock()
+        for keyword, resolved in [("close", False), (" FINISH ", True)]:
+            with self.subTest(keyword=keyword):
+                self.cog.end_report.reset_mock()
+                message.type = discord.MessageType.default
+                message.content = keyword
+                await self.cog.on_message(message)
+                self.cog.end_report.assert_not_awaited()
+
+                message.type = discord.MessageType.reply
+                await self.cog.on_message(message)
+                self.cog.end_report.assert_awaited_once_with(
+                    self.cog.find_current_guild.return_value, error=False, finish=resolved,
+                )
+        self.user.send.assert_not_awaited()
 
     async def test_failed_staff_delivery_does_not_mark_ticket_answered(self):
         report = await self.open_and_restart('report_user')
@@ -202,7 +253,8 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
             return_value=modbot_module.OpenReport(report.thread_info, self.user, self.thread,
                                                 self.thread, self.user.dm_channel),
         )
-        interaction = Mock(channel=self.thread, user=Mock(id=self.user_id + 1), edit_original_response=AsyncMock())
+        interaction = Mock(channel=self.thread, user=Mock(id=self.user_id + 1, mention="<@20>"),
+                           edit_original_response=AsyncMock())
         interaction.response.defer = AsyncMock()
         attachment = Mock(spec=discord.Attachment)
         with patch.object(hf, "send_report_attachment", AsyncMock(), create=True) as send_attachment:

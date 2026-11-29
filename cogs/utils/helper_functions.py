@@ -541,8 +541,10 @@ def build_report_short_description(author: discord.User, title: str, is_staff_te
     return entry_text
 
 STAFF_REPLY_INSTRUCTIONS = (
+    "Messages posted directly in this thread stay here and get a 🔇 reaction. "
     "To DM the reporter, use Discord Reply on a Modbot message with the reply ping on, or use `/reply`. "
-    "Use `/close` to end the conversation or `/finish` to mark it resolved."
+    "Reply to Modbot with `close` to end the conversation or `finish` to mark it resolved. "
+    "You can also use `/close` or `/finish`."
 )
 
 
