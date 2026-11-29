@@ -34,16 +34,20 @@ RY_TEST_SERV_ID = 275146036178059265
 async def reinitialize_buttons(admin):
     await admin.bot.wait_until_ready()
     buttons = admin.bot.db.get("buttons", {}).get("report_button", {})
-    restored = missing = 0
+    restored = missing = inaccessible = 0
     for channel_id, message_id in list(buttons.items()):
         try:
             await admin.setup_report_button_view(channel_id, message_id)
         except discord.NotFound:
             missing += 1
             logger.warning("Skipping missing report button message %s in channel %s", message_id, channel_id)
+        except discord.Forbidden:
+            inaccessible += 1
+            logger.warning("Skipping inaccessible report button message %s in channel %s", message_id, channel_id)
         else:
             restored += 1
-    logger.info("Report button restoration complete: %s restored, %s missing", restored, missing)
+    logger.info("Report button restoration complete: %s restored, %s missing, %s inaccessible",
+                restored, missing, inaccessible)
 
 
 class Admin(commands.Cog):
@@ -226,7 +230,7 @@ class Admin(commands.Cog):
         view = utils.RaiView(timeout=None)
         view.add_item(button)
         
-        channel = self.bot.get_channel(channel_id)
+        channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
         if msg_id:
             to_edit_msg = await channel.fetch_message(msg_id)
             if to_edit_msg:

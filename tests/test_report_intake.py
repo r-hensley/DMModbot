@@ -68,23 +68,27 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         await Admin.report.callback(Admin(self.bot), interaction)
         return interaction
 
-    async def test_report_button_restore_continues_after_missing_message(self):
+    async def test_report_button_restore_continues_after_missing_and_inaccessible_entries(self):
         self.bot.wait_until_ready = AsyncMock()
-        self.bot.db["buttons"] = {"report_button": {21: 31, 22: 32}}
+        self.bot.db["buttons"] = {"report_button": {21: 31, 22: 32, 23: 33}}
         missing = discord.NotFound(Mock(status=404), {"code": 10008, "message": "Unknown Message"})
+        inaccessible = discord.Forbidden(Mock(status=403), {"code": 50001, "message": "Missing Access"})
         deleted_channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=missing))
         surviving_message = SimpleNamespace(edit=AsyncMock())
         surviving_channel = SimpleNamespace(fetch_message=AsyncMock(return_value=surviving_message))
-        self.bot.get_channel = {21: deleted_channel, 22: surviving_channel}.get
+        self.bot.get_channel = {21: deleted_channel}.get
+        self.bot.fetch_channel = AsyncMock(side_effect=[inaccessible, surviving_channel])
 
         with self.assertLogs("cogs.admin", level="INFO") as logs:
             await reinitialize_buttons(Admin(self.bot))
 
         deleted_channel.fetch_message.assert_awaited_once_with(31)
-        surviving_channel.fetch_message.assert_awaited_once_with(32)
+        self.assertEqual([call.args[0] for call in self.bot.fetch_channel.await_args_list], [22, 23])
+        surviving_channel.fetch_message.assert_awaited_once_with(33)
         surviving_message.edit.assert_awaited_once()
         self.assertIn("Skipping missing report button message 31", logs.output[0])
-        self.assertIn("1 restored, 1 missing", logs.output[-1])
+        self.assertIn("Skipping inaccessible report button message 32", logs.output[1])
+        self.assertIn("1 restored, 1 missing, 1 inaccessible", logs.output[-1])
 
     async def test_dm_report_command_starts_empty_draft_with_server_selection(self):
         other = SimpleNamespace(id=8733, name="Another Server", fetch_member=AsyncMock(return_value=self.user))
