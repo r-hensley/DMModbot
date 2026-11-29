@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 from discord.ext import tasks
 
-from cogs.admin import Admin
+from cogs.admin import Admin, reinitialize_buttons
 from cogs.modbot import Modbot, OpenReport
 from cogs.report_intake import CloseReportView, DraftModal, TRACE_SECONDS, trace_flow
 from cogs.report_status import ReportStatus, ThreadStats
@@ -67,6 +67,24 @@ class ReportIntakeTest(unittest.IsolatedAsyncioTestCase):
         interaction.followup = SimpleNamespace(send=AsyncMock())
         await Admin.report.callback(Admin(self.bot), interaction)
         return interaction
+
+    async def test_report_button_restore_continues_after_missing_message(self):
+        self.bot.wait_until_ready = AsyncMock()
+        self.bot.db["buttons"] = {"report_button": {21: 31, 22: 32}}
+        missing = discord.NotFound(Mock(status=404), {"code": 10008, "message": "Unknown Message"})
+        deleted_channel = SimpleNamespace(fetch_message=AsyncMock(side_effect=missing))
+        surviving_message = SimpleNamespace(edit=AsyncMock())
+        surviving_channel = SimpleNamespace(fetch_message=AsyncMock(return_value=surviving_message))
+        self.bot.get_channel = {21: deleted_channel, 22: surviving_channel}.get
+
+        with self.assertLogs("cogs.admin", level="INFO") as logs:
+            await reinitialize_buttons(Admin(self.bot))
+
+        deleted_channel.fetch_message.assert_awaited_once_with(31)
+        surviving_channel.fetch_message.assert_awaited_once_with(32)
+        surviving_message.edit.assert_awaited_once()
+        self.assertIn("Skipping missing report button message 31", logs.output[0])
+        self.assertIn("1 restored, 1 missing", logs.output[-1])
 
     async def test_dm_report_command_starts_empty_draft_with_server_selection(self):
         other = SimpleNamespace(id=8733, name="Another Server", fetch_member=AsyncMock(return_value=self.user))

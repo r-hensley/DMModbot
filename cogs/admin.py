@@ -1,3 +1,4 @@
+import logging
 import os
 from typing import Literal, Optional
 
@@ -11,6 +12,7 @@ from .utils import helper_functions as hf
 from cogs.utils.BotUtils import bot_utils as utils
 
 dir_path = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+logger = logging.getLogger(__name__)
 
 INSTRUCTIONS = "\n".join([
     hf.STAFF_REPLY_INSTRUCTIONS,
@@ -30,25 +32,20 @@ RY_TEST_SERV_ID = 275146036178059265
 
 
 async def reinitialize_buttons(admin):
-    # example DB:
-    # {
-    # 'start_appeal_button':
-    #   {986061548877410354: 1233599842983477258,
-    #   1024106910225535076: 1233600145963094056,
-    #   1024106387472666715: 1233600190284304414,
-    #   985968511455232000: 1233600227957805158,
-    #   985968434263257138: 1233600254239309895},
-    # 'report_button': {554572239836545074: 1233599933563666462, 774660366620950538: 1233601399024124026},
-    # 'main_start_button': {985967093411368981: 1233600929740230667}
-    # }
     await admin.bot.wait_until_ready()
-    for button_name, button_dict in admin.bot.db.get('buttons', {}).items():
-        if button_name == 'report_button':
-            for channel_id, msg_id in button_dict.items():
-                print(f"Setting up report button for {channel_id=}, {msg_id=}")
-                await admin.setup_report_button_view(channel_id, msg_id)
-        
-        
+    buttons = admin.bot.db.get("buttons", {}).get("report_button", {})
+    restored = missing = 0
+    for channel_id, message_id in list(buttons.items()):
+        try:
+            await admin.setup_report_button_view(channel_id, message_id)
+        except discord.NotFound:
+            missing += 1
+            logger.warning("Skipping missing report button message %s in channel %s", message_id, channel_id)
+        else:
+            restored += 1
+    logger.info("Report button restoration complete: %s restored, %s missing", restored, missing)
+
+
 class Admin(commands.Cog):
     def __init__(self, bot):
         self.bot: commands.Bot = bot
