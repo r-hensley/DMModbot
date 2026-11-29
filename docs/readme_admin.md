@@ -47,7 +47,7 @@ Ordinary reports for an unconfigured secondary or voice room go to the main room
 
 ## Manage tickets
 
-- To DM the reporter, use Discord **Reply** on a Modbot message with the reply ping enabled, or use `/reply` with text or an attachment. Ordinary thread messages stay with staff and get a 🔇 reaction. Each staff member gets a one-time reminder in the thread.
+- To DM the reporter, use Discord **Reply** on a Modbot message with the reply ping enabled, or use `/reply` with text or an attachment. A successful `/reply` posts what was sent in the thread. Ordinary thread messages stay with staff and get a 🔇 reaction. Each staff member gets a one-time reminder in the thread.
 - Reply to Modbot with `close` to end the conversation or `finish` to mark it resolved and archive it. You can also use `/close` or `/finish`. Reporters can use the close button or type `close` in DMs.
 - Run `/resolve_after time:1d` inside a ticket to schedule closure. From **$meta_post**, specify `post` to select a ticket in that same forum. A reporter reply cancels the timer.
 - Use `/block` with either a member or a user ID to toggle that user’s access to the report room.

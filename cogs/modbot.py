@@ -574,12 +574,12 @@ class Modbot(commands.Cog):
                     attachment: Optional[discord.Attachment] = None):
         """Send a message or attachment to the reporter from an active ticket."""
         if not self.can_use_report_thread(interaction.channel, interaction.user):
-            await interaction.response.send_message("Use this in a report thread you can post in.", ephemeral=True)
+            await interaction.response.send_message("Use this in a report thread you can post in.")
             return
         if not text.strip() and attachment is None:
-            await interaction.response.send_message("Include a message or attachment.", ephemeral=True)
+            await interaction.response.send_message("Include a message or attachment.")
             return
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await interaction.response.defer(thinking=True)
         try:
             report = await self.find_staff_report(interaction.channel)
             if report is None:
@@ -593,7 +593,20 @@ class Modbot(commands.Cog):
             logger.warning("Staff reply failed in thread %s (HTTP %s)", interaction.channel_id, error.status)
             await interaction.edit_original_response(content="I couldn't finish delivering that reply.")
             return
-        await interaction.edit_original_response(content="Sent to the reporter.")
+        confirmation = "Sent to the reporter."
+        embed = discord.Embed(description=text) if text.strip() else None
+        mentions = discord.AllowedMentions.none()
+        if attachment is not None:
+            try:
+                file = await attachment.to_file()
+                await interaction.edit_original_response(content=confirmation, embed=embed, attachments=[file],
+                                                         allowed_mentions=mentions)
+                return
+            except discord.HTTPException as error:
+                logger.warning("Could not archive staff reply attachment in thread %s (HTTP %s)",
+                               interaction.channel_id, error.status)
+                confirmation += f"\nAttachment link <{attachment.url}>"
+        await interaction.edit_original_response(content=confirmation, embed=embed, allowed_mentions=mentions)
 
     @app_commands.command()
     @app_commands.guild_only()

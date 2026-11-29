@@ -246,7 +246,7 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.thread_info["mods"], [])
         self.assertIn("followup_due_at", report.thread_info)
 
-    async def test_staff_slash_reply_can_send_only_an_attachment(self):
+    async def test_staff_slash_reply_also_archives_an_attachment_in_the_thread(self):
         report = await self.open_and_restart('report_user')
         self.cog.can_use_report_thread = Mock(return_value=True)
         self.cog.find_staff_report = AsyncMock(
@@ -256,12 +256,37 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         interaction = Mock(channel=self.thread, user=Mock(id=self.user_id + 1, mention="<@20>"),
                            edit_original_response=AsyncMock())
         interaction.response.defer = AsyncMock()
-        attachment = Mock(spec=discord.Attachment)
+        file = Mock(spec=discord.File)
+        attachment = Mock(spec=discord.Attachment, to_file=AsyncMock(return_value=file))
         with patch.object(hf, "send_report_attachment", AsyncMock(), create=True) as send_attachment:
             await modbot_module.Modbot.reply.callback(self.cog, interaction, attachment=attachment)
             send_attachment.assert_awaited_once_with(self.user.dm_channel, attachment)
-        interaction.edit_original_response.assert_awaited_once_with(content="Sent to the reporter.")
+        interaction.response.defer.assert_awaited_once_with(thinking=True)
+        interaction.edit_original_response.assert_awaited_once()
+        record = interaction.edit_original_response.await_args.kwargs
+        self.assertEqual(record["content"], "Sent to the reporter.")
+        self.assertEqual(record["attachments"], [file])
         self.assertTrue(report.thread_info["followup_answered"])
+
+    async def test_staff_slash_reply_leaves_a_public_record_of_the_text(self):
+        report = await self.open_and_restart('report_user')
+        self.cog.can_use_report_thread = Mock(return_value=True)
+        self.cog.find_staff_report = AsyncMock(
+            return_value=modbot_module.OpenReport(report.thread_info, self.user, self.thread,
+                                                self.thread, self.user.dm_channel),
+        )
+        interaction = Mock(channel=self.thread, user=Mock(id=self.user_id + 1, mention="<@20>"),
+                           edit_original_response=AsyncMock())
+        interaction.response.defer = AsyncMock()
+        text = "Here's the reply.\nAnother line with @everyone."
+
+        await modbot_module.Modbot.reply.callback(self.cog, interaction, text=text)
+
+        interaction.response.defer.assert_awaited_once_with(thinking=True)
+        self.user.send.assert_awaited_once_with(f">>> **Moderator 1**: {text}")
+        record = interaction.edit_original_response.await_args.kwargs
+        self.assertEqual(record["embed"].description, text)
+        self.assertEqual(record["allowed_mentions"].to_dict(), {"parse": []})
 
     async def test_closed_report_has_no_reminder(self):
         report = await self.open_and_restart('report_user')
