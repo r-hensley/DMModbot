@@ -280,6 +280,42 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.thread_info["mods"], [])
         self.assertIn("followup_due_at", report.thread_info)
 
+    async def test_no_mutual_guilds_closes_the_report_and_explains_the_failed_reply(self):
+        for slash in (False, True):
+            with self.subTest(slash=slash):
+                report = await self.open_and_restart('report_user')
+                message = self.staff_message(report)
+                self.bot.db["staff_reply_notice_seen"] = [message.author.id]
+                self.bot.db["scheduled_resolutions"] = {self.thread_id: {}}
+                self.thread.send.reset_mock()
+                self.user.send.reset_mock()
+                self.user.send.side_effect = discord.Forbidden(
+                    Mock(status=403), {"code": 50278, "message": "Cannot send messages due to having no mutual guilds"},
+                )
+                notice = (
+                    "Discord couldn't deliver the reply because Modbot and the reporter no longer share a server. "
+                    "The report was closed."
+                )
+                with (patch.object(hf, "close_thread", AsyncMock(), create=True) as close_thread,
+                      patch.object(hf, "log_record_of_report", AsyncMock(), create=True)):
+                    if slash:
+                        self.cog.find_staff_report = self.cog.find_current_guild
+                        interaction = Mock(channel=self.thread, user=message.author, edit_original_response=AsyncMock())
+                        interaction.response.defer = AsyncMock()
+                        await modbot_module.Modbot.reply.callback(self.cog, interaction, text=message.content)
+                        interaction.edit_original_response.assert_awaited_once_with(content=notice)
+                        self.thread.send.assert_not_awaited()
+                    else:
+                        await self.cog.on_message(message)
+                        self.thread.send.assert_awaited_once_with(notice)
+                        hf.try_add_reaction.assert_not_awaited()
+                    close_thread.assert_awaited_once_with(self.thread, False)
+
+                self.user.send.assert_awaited_once()
+                self.assertNotIn(self.user_id, self.bot.db["reports"])
+                self.assertNotIn(self.thread_id, self.bot.db["scheduled_resolutions"])
+                self.assertFalse(report.thread_info["followup_answered"])
+
     async def test_staff_slash_reply_also_archives_an_attachment_in_the_thread(self):
         report = await self.open_and_restart('report_user')
         self.cog.can_use_report_thread = Mock(return_value=True)

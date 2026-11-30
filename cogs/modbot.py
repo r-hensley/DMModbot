@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional, Union
 from weakref import WeakValueDictionary
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 FOLLOWUP_DELAY = 60
 STAFF_REPLY_HINT_THRESHOLD = 15
 STAFF_REPLY_HINT = "To send a message to the reporter, use **Reply** on any Modbot message, including this one."
+NO_MUTUAL_GUILDS = 50278
 
 # database structure
 # {
@@ -77,6 +79,15 @@ class OpenReport:
     thread: discord.Thread
     source: Union[discord.Thread, discord.DMChannel]
     dest: Union[discord.Thread, discord.DMChannel]
+
+
+class StaffReplyResult(Enum):
+    SENT = "Sent to the reporter."
+    INACTIVE = "This thread has no active report."
+    UNREACHABLE = (
+        "Discord couldn't deliver the reply because Modbot and the reporter no longer share a server. "
+        "The report was closed."
+    )
 
 
 class Modbot(commands.Cog):
@@ -477,8 +488,11 @@ class Modbot(commands.Cog):
 
     async def send_message(self, msg: discord.Message, open_report: OpenReport):
         if isinstance(open_report.dest, discord.DMChannel):
-            if await self.send_staff_reply(open_report, msg.author, msg.content, message=msg):
+            result = await self.send_staff_reply(open_report, msg.author, msg.content, message=msg)
+            if result is StaffReplyResult.SENT:
                 await hf.try_add_reaction(msg, "📨")
+            elif result is StaffReplyResult.UNREACHABLE:
+                await open_report.thread.send(result.value)
             return
 
         thread_info = open_report.thread_info
@@ -535,18 +549,18 @@ class Modbot(commands.Cog):
             elif followup_changed:
                 await hf.dump_json()
 
-    async def send_staff_reply(self, open_report, author, content, *, message=None, attachment=None):
+    async def send_staff_reply(self, open_report, author, content, *, message=None, attachment=None) -> StaffReplyResult:
         if not content.strip() and attachment is None and not (
             message and (message.attachments or message.embeds or message.stickers)
         ):
-            return False
+            return StaffReplyResult.INACTIVE
 
         report = open_report.thread_info
         thread_id = report["thread_id"]
         lock = self.staff_reply_locks.setdefault(thread_id, asyncio.Lock())
         async with lock:
             if thread_id in self.closing_reports or self.bot.db["reports"].get(report["user_id"]) is not report:
-                return False
+                return StaffReplyResult.INACTIVE
 
             mods = report["mods"]
             moderator_number = mods.index(author.id) + 1 if author.id in mods else len(mods) + 1
@@ -555,14 +569,21 @@ class Modbot(commands.Cog):
             visible = report.get("not_anonymous") or permanently_visible
             label = author.mention if visible else f"**Moderator {moderator_number}**"
             prefix = f">>> {label}: "
-            if content.strip():
-                size = 2000 - len(prefix)
-                for start in range(0, len(content), size):
-                    await open_report.dest.send(prefix + content[start:start + size])
-            if message is not None:
-                await hf.forward_report_media(open_report.dest, message)
-            if attachment is not None:
-                await hf.send_report_attachment(open_report.dest, attachment)
+            try:
+                if content.strip():
+                    size = 2000 - len(prefix)
+                    for start in range(0, len(content), size):
+                        await open_report.dest.send(prefix + content[start:start + size])
+                if message is not None:
+                    await hf.forward_report_media(open_report.dest, message)
+                if attachment is not None:
+                    await hf.send_report_attachment(open_report.dest, attachment)
+            except discord.Forbidden as error:
+                if error.code != NO_MUTUAL_GUILDS:
+                    raise
+                await self.end_report(open_report, error=False, notify=False)
+                logger.info("Closed report thread %s after Discord refused the DM (no mutual guilds)", thread_id)
+                return StaffReplyResult.UNREACHABLE
 
             if author.id not in mods:
                 mods.append(author.id)
@@ -580,7 +601,7 @@ class Modbot(commands.Cog):
                     except discord.HTTPException:
                         pass
             await hf.dump_json()
-        return True
+        return StaffReplyResult.SENT
 
     @app_commands.command()
     @app_commands.guild_only()
@@ -598,17 +619,18 @@ class Modbot(commands.Cog):
         try:
             report = await self.find_staff_report(interaction.channel)
             if report is None:
-                await interaction.edit_original_response(content="This thread has no active report.")
+                await interaction.edit_original_response(content=StaffReplyResult.INACTIVE.value)
                 return
             await self.show_staff_reply_notice(interaction.channel, interaction.user)
-            if not await self.send_staff_reply(report, interaction.user, text, attachment=attachment):
-                await interaction.edit_original_response(content="This thread has no active report.")
-                return
+            result = await self.send_staff_reply(report, interaction.user, text, attachment=attachment)
         except discord.HTTPException as error:
             logger.warning("Staff reply failed in thread %s (HTTP %s)", interaction.channel_id, error.status)
             await interaction.edit_original_response(content="I couldn't finish delivering that reply.")
             return
-        confirmation = "Sent to the reporter."
+        if result is not StaffReplyResult.SENT:
+            await interaction.edit_original_response(content=result.value)
+            return
+        confirmation = result.value
         embed = discord.Embed(description=text) if text.strip() else None
         mentions = discord.AllowedMentions.none()
         if attachment is not None:
