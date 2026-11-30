@@ -218,6 +218,40 @@ class ReportGuidanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.thread.send.await_count, 2)
         self.assertEqual(self.bot.db["staff_reply_notice_seen"], [20, 21])
 
+    async def test_staff_reply_hint_is_posted_after_each_fifteen_consecutive_messages(self):
+        report = await self.open_and_restart('report_user')
+        message = self.staff_message(report, content="")
+        message.type = discord.MessageType.default
+        self.bot.db["staff_reply_notice_seen"] = [message.author.id]
+        self.thread.send.reset_mock()
+
+        for streak in range(2):
+            for _ in range(14):
+                await self.cog.on_message(message)
+            self.assertEqual(self.thread.send.await_count, streak)
+            await self.cog.on_message(message)
+            self.assertEqual(self.thread.send.await_count, streak + 1)
+            self.assertEqual(self.thread.send.await_args.args, (
+                "To send a message to the reporter, use **Reply** on any Modbot message, including this one.",
+            ))
+        self.user.send.assert_not_awaited()
+
+    async def test_modbot_message_resets_the_staff_reply_hint_count(self):
+        report = await self.open_and_restart('report_user')
+        message = self.staff_message(report, content="")
+        message.type = discord.MessageType.default
+        self.bot.db["staff_reply_notice_seen"] = [message.author.id]
+        self.thread.send.reset_mock()
+
+        for _ in range(14):
+            await self.cog.on_message(message)
+        await self.cog.on_message(Mock(author=Mock(id=self.bot.user.id, bot=True), channel=self.thread))
+        for _ in range(14):
+            await self.cog.on_message(message)
+        self.thread.send.assert_not_awaited()
+        await self.cog.on_message(message)
+        self.thread.send.assert_awaited_once_with(modbot_module.STAFF_REPLY_HINT)
+
     async def test_native_close_and_finish_require_a_reply_and_are_not_forwarded(self):
         report = await self.open_and_restart('report_user')
         message = self.staff_message(report)

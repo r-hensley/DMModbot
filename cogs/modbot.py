@@ -15,6 +15,8 @@ from .utils import helper_functions as hf
 
 logger = logging.getLogger(__name__)
 FOLLOWUP_DELAY = 60
+STAFF_REPLY_HINT_THRESHOLD = 15
+STAFF_REPLY_HINT = "To send a message to the reporter, use **Reply** on any Modbot message, including this one."
 
 # database structure
 # {
@@ -85,6 +87,8 @@ class Modbot(commands.Cog):
         self.closing_reports = set()
         self.staff_reply_locks = WeakValueDictionary()
         self.staff_reply_notice_lock = asyncio.Lock()
+        # shortcut: streaks reset on reload, persist them if they need to survive restarts
+        self.staff_message_streaks: dict[int, int] = {}
         # dict w/ key ID and value of last left report room time
         if not hasattr(self.bot, "recently_in_report_room"):
             self.bot.recently_in_report_room = {}
@@ -104,7 +108,9 @@ class Modbot(commands.Cog):
     @commands.Cog.listener()
     async def on_message(self, msg: discord.Message):
         if msg.author.bot:
-            return  # ignore messages from bots
+            if msg.author.id == self.bot.user.id:
+                self.staff_message_streaks.pop(msg.channel.id, None)
+            return
 
         if isinstance(msg.channel, discord.VoiceChannel):
             return  # messages in new voice channel text channels were causing bugs
@@ -115,6 +121,15 @@ class Modbot(commands.Cog):
                     or msg.channel.id in self.closing_reports
                     or msg.channel.id not in get_thread_id_to_thread_info(self.bot.db)):
                 return
+            thread_id = msg.channel.id
+            count = self.staff_message_streaks.get(thread_id, 0) + 1
+            self.staff_message_streaks[thread_id] = count
+            if count == STAFF_REPLY_HINT_THRESHOLD:
+                self.staff_message_streaks.pop(thread_id, None)
+                try:
+                    await msg.channel.send(STAFF_REPLY_HINT)
+                except discord.HTTPException as error:
+                    logger.warning("Could not post staff reply hint in thread %s (HTTP %s)", thread_id, error.status)
             await self.show_staff_reply_notice(msg.channel, msg.author)
             if not await self.is_staff_reply(msg):
                 await hf.try_add_reaction(msg, "🔇")
@@ -774,6 +789,7 @@ class Modbot(commands.Cog):
         try:
             thread = open_report.thread
             await hf.close_thread(thread, finish)
+            self.staff_message_streaks.pop(thread_id, None)
             if self.bot.db['reports'].get(user_id) is report:
                 del self.bot.db['reports'][user_id]
             self.bot.db.get('scheduled_resolutions', {}).pop(thread_id, None)
