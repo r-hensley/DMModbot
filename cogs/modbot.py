@@ -810,6 +810,9 @@ class Modbot(commands.Cog):
             trace_flow("report_closing", interrupted=bool(error))
         try:
             thread = open_report.thread
+            if finish and notify:
+                # Posting after archiving would reopen the thread.
+                await self.notify_end_thread(thread, None, error)
             await hf.close_thread(thread, finish)
             self.staff_message_streaks.pop(thread_id, None)
             if self.bot.db['reports'].get(user_id) is report:
@@ -820,10 +823,14 @@ class Modbot(commands.Cog):
                 if report.get('dm_card_id'):
                     await self.update_dm_report_card(open_report.user.dm_channel, open_report.user, report,
                                                      error=error, notify=notify)
-                    if notify:
+                    if notify and not finish:
                         await self.notify_end_thread(thread, None, error)
                 elif notify:
-                    await self.notify_end_thread(open_report.source, open_report.dest, error)
+                    source, dest = open_report.source, open_report.dest
+                    if finish:
+                        source = None if source == thread else source
+                        dest = None if dest == thread else dest
+                    await self.notify_end_thread(source, dest, error)
                 if not report.get('anonymous_reporter'):
                     await hf.log_record_of_report(thread, open_report.user)
             finally:

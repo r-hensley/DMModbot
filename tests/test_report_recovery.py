@@ -1,9 +1,10 @@
 """Recover uncached and archived threads before disconnecting open reports."""
 import unittest
+from unittest.mock import AsyncMock
 
 import discord
 
-from report_test_support import ReportTestCase, hf, resolve_module, status_module
+from report_test_support import ReportTestCase, hf, modbot_module, resolve_module, status_module
 
 
 class ReportRecoveryTests(ReportTestCase):
@@ -140,7 +141,6 @@ class ReportRecoveryTests(ReportTestCase):
 
 
     async def test_normal_report_closure_cancels_its_timer(self):
-        from report_test_support import modbot_module
         await self.modbot.end_report(
             modbot_module.OpenReport(self.report, self.user, self.thread,
                                      self.user.dm_channel, self.thread),
@@ -149,6 +149,35 @@ class ReportRecoveryTests(ReportTestCase):
         self.assert_disconnected()
         self.assertNotIn(self.thread_id, self.bot.db['scheduled_resolutions'])
         self.user.dm_channel.send.assert_awaited_once()
+
+    async def test_finishing_keeps_the_thread_archived_after_the_closure_notice(self):
+        async def send_to_thread(*args, **kwargs):
+            # Discord opens an archived thread again if sent a message.
+            self.thread.archived = False
+
+        self.thread.send.side_effect = send_to_thread
+        self.modbot.update_dm_report_card = AsyncMock()
+        for dm_card_id in (None, 123):
+            with self.subTest(dm_card_id=dm_card_id):
+                self.report['dm_card_id'] = dm_card_id
+                self.bot.db['reports'][self.user_id] = self.report
+                self.thread.archived = False
+                self.thread.send.reset_mock()
+                self.user.dm_channel.send.reset_mock()
+                await self.modbot.end_report(
+                    modbot_module.OpenReport(self.report, self.user, self.thread,
+                                             self.thread, self.user.dm_channel),
+                    error=False, finish=True,
+                )
+                self.thread.send.assert_awaited_once()
+                self.assertTrue(self.thread.archived)
+                self.assertNotIn(self.user_id, self.bot.db['reports'])
+                if dm_card_id is None:
+                    self.user.dm_channel.send.assert_awaited_once()
+                else:
+                    self.modbot.update_dm_report_card.assert_awaited_once_with(
+                        self.user.dm_channel, self.user, self.report, error=False, notify=True,
+                    )
 
 
 if __name__ == '__main__':
